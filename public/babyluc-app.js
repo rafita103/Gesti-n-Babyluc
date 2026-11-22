@@ -2600,11 +2600,6 @@ const ClientesModule = (() => {
         <td class="px-4 py-3 text-right font-semibold">${fmtEur(c.totalGastado)}</td>
         <td class="px-4 py-3 text-center">${c.numPedidos}</td>
         <td class="px-4 py-3 text-gray-500 text-xs">${fmtFecha(c.ultimoPedido)}</td>
-        <td class="px-4 py-3 text-right whitespace-nowrap" onclick="event.stopPropagation()">
-          <button type="button" data-cli-open="${c.id}" class="px-2.5 py-1 text-xs rounded-lg border border-gray-200 hover:bg-gray-100 cursor-pointer mr-1">Ver</button>
-          <button type="button" data-cli-edit="${c.id}" class="px-2.5 py-1 text-xs rounded-lg border border-gray-200 hover:bg-gray-100 cursor-pointer mr-1">Editar</button>
-          <button type="button" data-cli-del="${c.id}" class="px-2 py-1 text-xs rounded-lg border border-red-200 bg-red-50 text-red-700 cursor-pointer">✕</button>
-        </td>
       </tr>
     `).join('');
 
@@ -3464,8 +3459,31 @@ const PedidosModule = (() => {
     wizStep: 1, wizCliente: null, wizLineas: [], wizSelectedArt: null, wizActiveBolsa: null,
     wizCatalogo: [], wizVariantesMap: new Map(), wizCreatedPedidoId: null,
     pagoPedidoId: null, pagoMethod: null, detSelectedArt: null,
-    cerrarBolsaKey: null, bolsaPayMethod: null
+    cerrarBolsaKey: null, bolsaPayMethod: null,
+    detEditMode: false, detSyncStock: true
   };
+
+  function toDateInputValue(iso) {
+    if (!iso) return '';
+    const s = String(iso).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const d = new Date(s);
+    if (Number.isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  function buildIsoFromDateInput(ymd, oldIso = null) {
+    const clean = String(ymd || '').trim();
+    if (!clean) return null;
+    if (oldIso && toDateInputValue(oldIso) === clean) return oldIso;
+    const d = new Date(`${clean}T12:00:00`);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  function shouldSyncStockForPedido(p) {
+    if (!p || p.estado === 'cancelado') return false;
+    return state.detEditMode ? Boolean(state.detSyncStock) : true;
+  }
 
   function isPedidoEnBolsaActiva(p) {
     return Boolean(p && p.enBolsa && (p.estado === 'pendiente_pago' || p.estado === 'pagado'));
@@ -4052,6 +4070,8 @@ const PedidosModule = (() => {
   async function openDetalle(id, opts = {}) {
     state.currentPedidoId = Number(id);
     state.returnToClienteId = opts.returnToClienteId || null;
+    state.detEditMode = false;
+    state.detSyncStock = true;
     document.getElementById('det-btn-volver').textContent = state.returnToClienteId ? '← Volver a la ficha del cliente' : '← Volver a pedidos';
     await renderDetalle();
     showSubview('detalle');
@@ -4122,18 +4142,32 @@ const PedidosModule = (() => {
         : `<button type="button" id="det-btn-meter-bolsa" class="px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-sm cursor-pointer">🛍️ Dejar en bolsa</button>`)
       : '';
 
+    const editFull = Boolean(state.detEditMode);
+    const edit = editFull || p.estado === 'pendiente_pago';
+    const bEdit = editFull
+      ? `<button type="button" id="det-btn-toggle-edit" class="px-3.5 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-300 font-semibold text-sm cursor-pointer">✅ Terminar edición</button>`
+      : `<button type="button" id="det-btn-toggle-edit" class="px-3.5 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-800 font-semibold text-sm cursor-pointer">✏️ Editar pedido</button>`;
+
     if (p.estado === 'pendiente_pago') {
-      accEl.innerHTML = `<button type="button" id="det-btn-pagar" class="px-4 py-2 rounded-xl bg-[#B6BEB2] hover:bg-[#A3ADA0] text-gray-900 font-semibold text-sm cursor-pointer">Marcar como pagado</button> ${bBolsa} ${bAlb}`;
+      accEl.innerHTML = `<button type="button" id="det-btn-pagar" class="px-4 py-2 rounded-xl bg-[#B6BEB2] hover:bg-[#A3ADA0] text-gray-900 font-semibold text-sm cursor-pointer">Marcar como pagado</button> ${bBolsa} ${bAlb} ${bEdit}`;
       document.getElementById('det-btn-pagar').onclick = () => { state.pagoPedidoId = p.id; state.pagoMethod = null; document.getElementById('modal-pedido-pago').classList.remove('hidden'); };
     } else if (p.estado === 'pagado') {
-      accEl.innerHTML = `<button type="button" id="det-btn-enviar" class="px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold text-sm cursor-pointer">Marcar como enviado</button> ${bBolsa} ${bAlb} ${bFac}`;
+      accEl.innerHTML = `<button type="button" id="det-btn-enviar" class="px-4 py-2 rounded-xl bg-blue-600 text-white font-semibold text-sm cursor-pointer">Marcar como enviado</button> ${bBolsa} ${bAlb} ${bFac} ${bEdit}`;
       document.getElementById('det-btn-enviar').onclick = () => cambiarEstadoSimple(p.id, 'enviado', 'Pedido marcado como enviado');
     } else if (p.estado === 'enviado') {
-      accEl.innerHTML = `<button type="button" id="det-btn-comp" class="px-4 py-2 rounded-xl bg-green-600 text-white font-semibold text-sm cursor-pointer">Marcar como completado</button> ${bAlb} ${bFac}`;
+      accEl.innerHTML = `<button type="button" id="det-btn-comp" class="px-4 py-2 rounded-xl bg-green-600 text-white font-semibold text-sm cursor-pointer">Marcar como completado</button> ${bAlb} ${bFac} ${bEdit}`;
       document.getElementById('det-btn-comp').onclick = () => cambiarEstadoSimple(p.id, 'completado', 'Pedido completado manualmente');
     } else if (p.estado === 'completado') {
-      accEl.innerHTML = `${bAlb} ${bFac}`;
-    } else accEl.innerHTML = '';
+      accEl.innerHTML = `${bAlb} ${bFac} ${bEdit}`;
+    } else {
+      accEl.innerHTML = `${bEdit}`;
+    }
+
+    document.getElementById('det-btn-toggle-edit')?.addEventListener('click', () => {
+      state.detEditMode = !state.detEditMode;
+      if (state.detEditMode) state.detSyncStock = p.estado !== 'cancelado';
+      renderDetalle();
+    });
 
     document.getElementById('det-btn-cerrar-bolsa')?.addEventListener('click', () => openCerrarBolsaModal(getBolsaKey(p)));
     document.getElementById('det-btn-sacar-bolsa')?.addEventListener('click', async () => {
@@ -4147,21 +4181,46 @@ const PedidosModule = (() => {
     accEl.querySelectorAll('[data-doc="factura"]').forEach(b => b.onclick = () => DocumentosModule.abrirFactura(p.id));
     document.getElementById('det-btn-cancelar-pedido').classList.toggle('hidden', p.estado === 'cancelado');
 
+    const fullEditBox = document.getElementById('det-full-edit-box');
+    if (fullEditBox) {
+      fullEditBox.classList.toggle('hidden', !editFull);
+      if (editFull) {
+        const allClientes = (await db.clientes.toArray()).sort((a, b) => String(a.nombre || '').localeCompare(String(b.nombre || ''), 'es'));
+        const cliSel = document.getElementById('det-edit-cliente-id');
+        if (cliSel) {
+          cliSel.innerHTML = `<option value="">Sin vincular / entrada manual</option>` +
+            allClientes.map(c => `<option value="${c.id}" ${Number(p.clienteId) === c.id ? 'selected' : ''}>${esc(c.nombre || 'Sin nombre')}${c.telefono ? ` (${esc(c.telefono)})` : ''}</option>`).join('');
+        }
+        document.getElementById('det-edit-nombre-cli').value = p.nombreCliente || '';
+        document.getElementById('det-edit-tel-cli').value = p.telefonoCliente || '';
+        document.getElementById('det-edit-numero').value = p.numero || '';
+        document.getElementById('det-edit-factura').value = p.numeroFactura || '';
+        document.getElementById('det-edit-fecha').value = toDateInputValue(p.fecha);
+        document.getElementById('det-edit-estado').value = p.estado || 'pendiente_pago';
+        document.getElementById('det-edit-metodo').value = p.metodoPago || '';
+        document.getElementById('det-edit-fecha-pago').value = toDateInputValue(p.fechaPago);
+        document.getElementById('det-edit-en-bolsa').checked = Boolean(p.enBolsa);
+        document.getElementById('det-edit-sync-stock').checked = Boolean(state.detSyncStock);
+      }
+    }
+
     const devMap = new Map();
     (p.devoluciones || []).forEach(d => (d.items || []).forEach(it => devMap.set(it.lineaId, (devMap.get(it.lineaId) || 0) + Number(it.cantidad || 0))));
     const puedeDevParcial = ['pagado', 'enviado', 'completado'].includes(p.estado) && lineas.some(l => Number(l.precioUnitario || 0) > 0 && l.descripcionVariante !== 'Portes' && (Number(l.cantidad || 0) - (devMap.get(l.id) || 0)) > 0);
     const devParcialBtn = document.getElementById('det-btn-devolucion-parcial');
     if (devParcialBtn) devParcialBtn.classList.toggle('hidden', !puedeDevParcial);
 
-    const edit = p.estado === 'pendiente_pago';
     document.getElementById('det-add-articulo-box').classList.toggle('hidden', !edit);
     document.getElementById('det-col-quitar-th').classList.toggle('hidden', !edit);
-    document.getElementById('det-edit-hint').textContent = edit ? 'Edición activa (precios y líneas editables)' : 'Solo lectura';
+    document.getElementById('det-edit-hint').textContent = editFull
+      ? 'Edición completa activa (cualquier dato editable)'
+      : (edit ? 'Edición activa (precios y líneas editables)' : 'Solo lectura · Pulsa "Editar pedido" para modificar');
     const impEdit = document.getElementById('det-importes-edit');
     const tieneImportesLegacy = Number(p.descuentoValor || 0) > 0 || Number(p.gastosEnvio || 0) > 0;
     if (impEdit) {
-      impEdit.classList.toggle('hidden', !(edit && tieneImportesLegacy));
-      if (edit && tieneImportesLegacy) {
+      const showImp = editFull || (edit && tieneImportesLegacy);
+      impEdit.classList.toggle('hidden', !showImp);
+      if (showImp) {
         document.getElementById('det-desc-tipo').value = p.descuentoTipo === 'pct' ? 'pct' : 'eur';
         document.getElementById('det-desc-valor').value = p.descuentoValor ? Number(p.descuentoValor) : '';
         document.getElementById('det-envio').value = p.gastosEnvio ? Number(p.gastosEnvio) : '';
@@ -4176,7 +4235,10 @@ const PedidosModule = (() => {
       const dSearch = document.getElementById('det-add-search'); if (dSearch) dSearch.value = '';
       const dPrice = document.getElementById('det-add-precio'); if (dPrice) dPrice.value = '';
       const dCant = document.getElementById('det-add-cantidad'); if (dCant) dCant.value = 1;
-      const dVar = document.getElementById('det-add-variante'); if (dVar) { dVar.innerHTML = '<option value="">Variante</option>'; dVar.disabled = true; }
+      const dVar = document.getElementById('det-add-variante');
+      if (dVar) { dVar.innerHTML = '<option value="">Variante</option>'; dVar.disabled = true; dVar.classList.remove('hidden'); }
+      const dVarLib = document.getElementById('det-add-variante-libre');
+      if (dVarLib) { dVarLib.value = ''; dVarLib.classList.add('hidden'); }
       const dDescN = document.getElementById('det-add-desc-nombre'); if (dDescN) dDescN.value = 'Descuento';
       const dDescV = document.getElementById('det-add-desc-valor'); if (dDescV) dDescV.value = '';
       await populatePorteSelector('det-porte-select', 'det-porte-nombre', 'det-porte-precio');
@@ -4193,17 +4255,28 @@ const PedidosModule = (() => {
           ? `<span class="px-1.5 py-0.5 rounded bg-[#EAEEE9] text-gray-800 text-xs font-medium">Portes</span>`
           : `<span class="text-gray-500">${esc(l.descripcionVariante)}</span>`;
       if (edit) {
+        const artVars = l.articuloId ? (state.wizVariantesMap.get(l.articuloId) || []) : [];
+        const matchedVar = l.varianteId ? artVars.some(v => v.id === Number(l.varianteId)) : false;
+        const varCellHtml = editFull
+          ? (artVars.length
+            ? `<select data-det-var-select="${l.id}" class="w-full min-w-[130px] px-2 py-1 text-xs border border-gray-200 rounded-lg bg-white mb-1">${artVars.map(v => `<option value="${v.id}" ${Number(l.varianteId) === v.id ? 'selected' : ''}>${esc(v.talla)} / ${esc(v.color)} (${v.stock})</option>`).join('')}<option value="__custom__" ${!matchedVar ? 'selected' : ''}>Texto libre / sin stock</option></select><input type="text" data-det-var-text="${l.id}" value="${esc(l.descripcionVariante || '')}" placeholder="Descripción variante" class="w-full min-w-[130px] px-2 py-1 text-[11px] text-gray-600 border border-gray-200 rounded-lg bg-white" />`
+            : `<input type="text" data-det-var-text="${l.id}" value="${esc(l.descripcionVariante || '')}" placeholder="Talla / color / detalle" class="w-full min-w-[120px] px-2 py-1 text-xs border border-gray-200 rounded-lg bg-white" />`)
+          : varBadge;
+        const ivaEditHtml = editFull
+          ? `<div class="mt-1 flex items-center justify-end gap-1 text-[11px] text-gray-500"><span>IVA %</span><input type="number" min="0" max="100" step="1" data-det-iva="${l.id}" value="${Number(l.tipoIVA ?? 21)}" class="w-12 text-right px-1 py-0.5 text-[11px] border border-gray-200 rounded bg-white" /></div>`
+          : '';
         return `
         <tr class="${isDesc ? 'bg-emerald-50/40' : ''}">
           <td class="px-4 py-2">
             <input type="text" data-det-nombre="${l.id}" value="${esc(l.nombreArticulo)}" class="w-full min-w-[140px] px-2 py-1 text-xs font-medium border border-gray-200 rounded-lg bg-white ${isDesc ? 'text-emerald-800' : ''}" />
           </td>
-          <td class="px-4 py-2">${varBadge}</td>
+          <td class="px-4 py-2">${varCellHtml}</td>
           <td class="px-4 py-2 text-center">
             <input type="number" min="1" data-det-cant="${l.id}" value="${l.cantidad}" class="w-16 text-center px-1.5 py-1 text-xs font-semibold border border-gray-200 rounded-lg bg-white" />
           </td>
           <td class="px-4 py-2 text-right">
             <input type="number" step="0.01" data-det-precio="${l.id}" value="${Number(l.precioUnitario || 0).toFixed(2)}" class="w-24 text-right px-2 py-1 text-xs font-medium border border-gray-200 rounded-lg bg-white ${isDesc ? 'text-emerald-700' : ''}" />
+            ${ivaEditHtml}
           </td>
           <td class="px-4 py-2 text-right font-semibold ${lt < 0 ? 'text-emerald-700' : ''}">${fmtEur(lt)}</td>
           <td class="px-3 py-2 text-center"><button type="button" data-det-del="${l.id}" class="text-red-500 font-bold cursor-pointer">✕</button></td>
@@ -4261,9 +4334,23 @@ const PedidosModule = (() => {
               <div class="font-semibold text-gray-900">${fmtFechaHora(d.fecha)} · <span class="text-red-700">-${fmtEur(d.totalDevuelto)}</span></div>
               <div class="text-gray-600">${(d.items || []).map(it => `${it.cantidad}× ${esc(it.nombreArticulo)} (${esc(it.descripcionVariante || '')})`).join(', ')}${d.nota ? ` · <em>${esc(d.nota)}</em>` : ''}</div>
             </div>
-            ${d.numeroRectificativa ? `<button type="button" data-doc-rect="${d.id}" class="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer whitespace-nowrap">📄 ${esc(d.numeroRectificativa)}</button>` : ''}
+            <div class="flex items-center gap-1.5">
+              ${d.numeroRectificativa ? `<button type="button" data-doc-rect="${d.id}" class="px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer whitespace-nowrap">📄 ${esc(d.numeroRectificativa)}</button>` : ''}
+              ${editFull ? `<button type="button" data-del-dev="${d.id}" class="px-2 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-[11px] font-semibold cursor-pointer whitespace-nowrap">✕ Quitar</button>` : ''}
+            </div>
           </div>`).join('');
         document.querySelectorAll('[data-doc-rect]').forEach(b => b.onclick = () => DocumentosModule.abrirRectificativa(p.id, Number(b.dataset.docRect)));
+        document.querySelectorAll('[data-del-dev]').forEach(b => {
+          b.onclick = async () => {
+            const devId = Number(b.dataset.delDev);
+            const cur = await db.pedidos.get(p.id);
+            if (!cur) return;
+            const nextDevs = (cur.devoluciones || []).filter(x => Number(x.id) !== devId);
+            await db.pedidos.update(p.id, { devoluciones: nextDevs });
+            showToast('Registro de devolución eliminado del pedido', 'success');
+            await renderDetalle(); await loadListado();
+          };
+        });
       }
     }
 
@@ -4788,15 +4875,132 @@ const PedidosModule = (() => {
     document.getElementById('det-btn-cancelar-pedido').addEventListener('click', () => cancelarPedido(state.currentPedidoId));
     document.getElementById('det-btn-eliminar-pedido').addEventListener('click', () => eliminarPedido(state.currentPedidoId));
 
-    // Editar líneas en detalle (pendiente_pago)
+    // Edición completa cabecera del pedido
+    document.getElementById('det-edit-sync-stock')?.addEventListener('change', e => {
+      state.detSyncStock = Boolean(e.target.checked);
+    });
+    document.getElementById('det-edit-cliente-id')?.addEventListener('change', async e => {
+      const cid = Number(e.target.value);
+      if (!cid) return;
+      const cli = await db.clientes.get(cid);
+      if (cli) {
+        document.getElementById('det-edit-nombre-cli').value = cli.nombre || '';
+        document.getElementById('det-edit-tel-cli').value = cli.telefono || '';
+      }
+    });
+    document.getElementById('det-btn-save-full-header')?.addEventListener('click', async () => {
+      const p = await db.pedidos.get(state.currentPedidoId);
+      if (!p) return;
+      const newNumero = (document.getElementById('det-edit-numero')?.value || '').trim();
+      if (!newNumero) return showToast('El número de pedido no puede estar vacío', 'warning');
+      if (newNumero !== p.numero) {
+        const dup = await db.pedidos.where('numero').equals(newNumero).first();
+        if (dup && dup.id !== p.id) return showToast(`Ya existe otro pedido con el número ${newNumero}`, 'error');
+      }
+
+      const cliIdRaw = document.getElementById('det-edit-cliente-id')?.value || '';
+      const newClienteId = cliIdRaw ? Number(cliIdRaw) : null;
+      const newNombreCli = (document.getElementById('det-edit-nombre-cli')?.value || '').trim();
+      const newTelCli = (document.getElementById('det-edit-tel-cli')?.value || '').trim();
+      const newFactura = (document.getElementById('det-edit-factura')?.value || '').trim() || null;
+      const newFecha = buildIsoFromDateInput(document.getElementById('det-edit-fecha')?.value, p.fecha) || p.fecha || new Date().toISOString();
+      const newEstado = document.getElementById('det-edit-estado')?.value || p.estado;
+      const newMetodo = (document.getElementById('det-edit-metodo')?.value || '').trim() || null;
+      const newFechaPagoRaw = document.getElementById('det-edit-fecha-pago')?.value || '';
+      let newFechaPago = buildIsoFromDateInput(newFechaPagoRaw, p.fechaPago);
+      if (!newFechaPagoRaw && newEstado === 'pagado' && !p.fechaPago) {
+        newFechaPago = new Date().toISOString();
+      }
+      const newEnBolsa = Boolean(document.getElementById('det-edit-en-bolsa')?.checked);
+      const newBolsaId = newEnBolsa ? (p.bolsaId || `BOLSA-${newClienteId || 'C'}-${Date.now()}`) : null;
+      const nowIso = new Date().toISOString();
+
+      await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
+        const ls = await db.lineasPedido.where('pedidoId').equals(p.id).toArray();
+        if (state.detSyncStock && p.estado !== newEstado) {
+          if (p.estado !== 'cancelado' && newEstado === 'cancelado') {
+            for (const l of ls) {
+              if (l.varianteId) {
+                const v = await db.variantes.get(l.varianteId);
+                if (v) {
+                  const qty = Number(l.cantidad || 0);
+                  const stockRes = Number(v.stock || 0) + qty;
+                  await db.variantes.update(v.id, { stock: stockRes });
+                  await registrarMovimientoStock({
+                    fecha: nowIso, articuloId: l.articuloId || null, varianteId: v.id,
+                    nombreArticulo: l.nombreArticulo, descripcionVariante: l.descripcionVariante || '',
+                    tipo: 'cancelacion', delta: qty, stockResultante: stockRes,
+                    referencia: newNumero, nota: 'Cambio manual a Cancelado'
+                  });
+                }
+              }
+            }
+          } else if (p.estado === 'cancelado' && newEstado !== 'cancelado') {
+            for (const l of ls) {
+              if (l.varianteId) {
+                const v = await db.variantes.get(l.varianteId);
+                if (v) {
+                  const qty = Number(l.cantidad || 0);
+                  const stockRes = Number(v.stock || 0) - qty;
+                  await db.variantes.update(v.id, { stock: stockRes });
+                  await registrarMovimientoStock({
+                    fecha: nowIso, articuloId: l.articuloId || null, varianteId: v.id,
+                    nombreArticulo: l.nombreArticulo, descripcionVariante: l.descripcionVariante || '',
+                    tipo: 'venta', delta: -qty, stockResultante: stockRes,
+                    referencia: newNumero, nota: 'Reactivado desde Cancelado'
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const hist = Array.isArray(p.historialEstados) ? [...p.historialEstados] : [];
+        hist.push({ estado: newEstado, fecha: nowIso, nota: 'Corrección manual de datos del pedido' });
+        const patch = {
+          numero: newNumero,
+          clienteId: newClienteId,
+          nombreCliente: newNombreCli || 'Cliente',
+          telefonoCliente: newTelCli || null,
+          fecha: newFecha,
+          estado: newEstado,
+          metodoPago: newMetodo,
+          numeroFactura: newFactura,
+          fechaPago: newFechaPago,
+          enBolsa: newEnBolsa,
+          bolsaId: newBolsaId,
+          historialEstados: hist
+        };
+        if (newEstado === 'enviado' && !p.fechaEnvio) patch.fechaEnvio = nowIso;
+        if (newEstado === 'completado' && !p.fechaCompletado) patch.fechaCompletado = nowIso;
+        await db.pedidos.update(p.id, patch);
+      });
+
+      await recalcularAlertasStock(false);
+      showToast('Datos del pedido guardados correctamente', 'success');
+      await renderDetalle();
+      await loadListado();
+    });
+
+    // Editar líneas en detalle (pendiente_pago o modo edición completa)
     document.getElementById('det-add-search').addEventListener('input', e => {
       const dd = document.getElementById('det-add-dropdown');
-      const q = e.target.value.trim().toLowerCase();
+      const qRaw = e.target.value.trim();
+      const q = qRaw.toLowerCase();
       state.detSelectedArt = null;
+      const selVar = document.getElementById('det-add-variante');
+      const libreVar = document.getElementById('det-add-variante-libre');
+      if (qRaw) {
+        if (selVar) selVar.classList.add('hidden');
+        if (libreVar) libreVar.classList.remove('hidden');
+      } else {
+        if (selVar) { selVar.classList.remove('hidden'); selVar.innerHTML = '<option value="">Variante</option>'; selVar.disabled = true; }
+        if (libreVar) { libreVar.classList.add('hidden'); libreVar.value = ''; }
+      }
       if (!q) { dd.classList.add('hidden'); return; }
       const m = state.wizCatalogo.filter(a => (a.nombre || '').toLowerCase().includes(q) || (a.codigo || '').toLowerCase().includes(q) || (a.aliases || []).some(al => (al || '').toLowerCase().includes(q))).slice(0, 8);
       dd.innerHTML = m.map(a => `<button type="button" data-dart="${a.id}" class="w-full text-left px-3 py-1.5 text-xs hover:bg-[#F5F7F4] cursor-pointer">${esc(a.nombre)}${a.codigo ? ` <span class="font-mono text-gray-400">[${esc(a.codigo)}]</span>` : ''} · ${fmtEur(a.precioVenta)}</button>`).join('');
-      dd.classList.remove('hidden');
+      dd.classList.toggle('hidden', m.length === 0);
     });
     document.getElementById('det-add-dropdown').addEventListener('click', e => {
       const b = e.target.closest('[data-dart]'); if (!b) return;
@@ -4807,40 +5011,64 @@ const PedidosModule = (() => {
       const dPrice = document.getElementById('det-add-precio');
       if (dPrice) dPrice.value = Number(a.precioVenta || 0).toFixed(2);
       const sel = document.getElementById('det-add-variante');
+      const libreVar = document.getElementById('det-add-variante-libre');
+      if (libreVar) { libreVar.classList.add('hidden'); libreVar.value = ''; }
       const vars = state.wizVariantesMap.get(a.id) || [];
-      sel.innerHTML = vars.map(v => `<option value="${v.id}">${esc(v.talla)} / ${esc(v.color)} (${v.stock})</option>`).join('');
-      sel.disabled = !vars.length;
+      if (sel) {
+        sel.classList.remove('hidden');
+        sel.innerHTML = vars.map(v => `<option value="${v.id}">${esc(v.talla)} / ${esc(v.color)} (${v.stock})</option>`).join('');
+        sel.disabled = !vars.length;
+      }
     });
     document.getElementById('det-btn-confirm-add').addEventListener('click', async () => {
-      if (!state.detSelectedArt) return;
-      const vId = Number(document.getElementById('det-add-variante').value);
       const cant = parseInt(document.getElementById('det-add-cantidad').value, 10);
-      if (!vId || !cant || cant < 1) return;
-      const a = state.detSelectedArt;
+      if (!cant || cant < 1) return showToast('Cantidad mínima: 1', 'warning');
       const rawPrecio = parseFloat(document.getElementById('det-add-precio')?.value || '');
-      const precioUnit = Number.isNaN(rawPrecio) ? Number(a.precioVenta || 0) : round2(rawPrecio);
-      const v = (state.wizVariantesMap.get(a.id) || []).find(x => x.id === vId);
       const nowIso = new Date().toISOString();
-      await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
-        const p = await db.pedidos.get(state.currentPedidoId);
-        const vb = await db.variantes.get(vId);
-        const stockRes = vb ? Number(vb.stock || 0) - cant : null;
-        if (vb) await db.variantes.update(vId, { stock: stockRes });
-        const descVar = `${v.talla} / ${v.color}`;
-        await db.lineasPedido.add({ pedidoId: state.currentPedidoId, articuloId: a.id, varianteId: vId, nombreArticulo: a.nombre, descripcionVariante: descVar, cantidad: cant, precioUnitario: precioUnit, tipoIVA: Number(a.tipoIVA || 21) });
-        await registrarMovimientoStock({
-          fecha: nowIso,
-          articuloId: a.id,
-          varianteId: vId,
-          nombreArticulo: a.nombre,
-          descripcionVariante: descVar,
-          tipo: 'venta',
-          delta: -cant,
-          stockResultante: stockRes,
-          referencia: p?.numero || '',
-          nota: 'Añadido al pedido'
+
+      if (state.detSelectedArt) {
+        const vId = Number(document.getElementById('det-add-variante').value);
+        if (!vId) return showToast('Selecciona una variante del artículo', 'warning');
+        const a = state.detSelectedArt;
+        const precioUnit = Number.isNaN(rawPrecio) ? Number(a.precioVenta || 0) : round2(rawPrecio);
+        const v = (state.wizVariantesMap.get(a.id) || []).find(x => x.id === vId);
+        await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
+          const p = await db.pedidos.get(state.currentPedidoId);
+          const descVar = v ? `${v.talla} / ${v.color}` : '';
+          await db.lineasPedido.add({
+            pedidoId: state.currentPedidoId, articuloId: a.id, varianteId: vId,
+            nombreArticulo: a.nombre, descripcionVariante: descVar,
+            cantidad: cant, precioUnitario: precioUnit, tipoIVA: Number(a.tipoIVA ?? 21)
+          });
+          if (shouldSyncStockForPedido(p)) {
+            const vb = await db.variantes.get(vId);
+            const stockRes = vb ? Number(vb.stock || 0) - cant : null;
+            if (vb) await db.variantes.update(vId, { stock: stockRes });
+            await registrarMovimientoStock({
+              fecha: nowIso, articuloId: a.id, varianteId: vId,
+              nombreArticulo: a.nombre, descripcionVariante: descVar,
+              tipo: 'venta', delta: -cant, stockResultante: stockRes,
+              referencia: p?.numero || '', nota: 'Añadido al pedido'
+            });
+          }
         });
-      });
+      } else {
+        const nombreLibre = (document.getElementById('det-add-search')?.value || '').trim();
+        if (!nombreLibre) return showToast('Busca un artículo o escribe un concepto', 'warning');
+        if (Number.isNaN(rawPrecio)) return showToast('Indica el precio del concepto', 'warning');
+        const descLibre = (document.getElementById('det-add-variante-libre')?.value || '').trim();
+        const emp = await db.empresa.get(1);
+        await db.lineasPedido.add({
+          pedidoId: state.currentPedidoId,
+          articuloId: null,
+          varianteId: null,
+          nombreArticulo: nombreLibre,
+          descripcionVariante: descLibre,
+          cantidad: cant,
+          precioUnitario: round2(rawPrecio),
+          tipoIVA: Number(emp?.ivaDefecto ?? 21)
+        });
+      }
       await recalcularAlertasStock(false); await renderDetalle(); await loadListado();
     });
     document.getElementById('det-btn-add-porte')?.addEventListener('click', async () => {
@@ -4893,30 +5121,104 @@ const PedidosModule = (() => {
       await renderDetalle(); await loadListado();
     });
     document.getElementById('det-lineas-tbody').addEventListener('change', async e => {
-      const lIdStr = e.target.dataset.detNombre ?? e.target.dataset.detCant ?? e.target.dataset.detPrecio;
+      const ds = e.target.dataset;
+      const lIdStr = ds.detNombre ?? ds.detCant ?? ds.detPrecio ?? ds.detVarText ?? ds.detVarSelect ?? ds.detIva;
       if (lIdStr === undefined) return;
       const lId = Number(lIdStr);
       const l = await db.lineasPedido.get(lId);
       if (!l) return;
-      if (e.target.dataset.detNombre !== undefined) {
+      const nowIso = new Date().toISOString();
+
+      if (ds.detNombre !== undefined) {
         const nuevo = e.target.value.trim();
         if (!nuevo) { e.target.value = l.nombreArticulo; return showToast('El nombre no puede estar vacío', 'warning'); }
         await db.lineasPedido.update(lId, { nombreArticulo: nuevo });
         showToast('Concepto actualizado', 'success');
-      } else if (e.target.dataset.detPrecio !== undefined) {
+      } else if (ds.detVarText !== undefined) {
+        const nuevoDesc = e.target.value.trim();
+        await db.lineasPedido.update(lId, { descripcionVariante: nuevoDesc });
+        showToast('Variante actualizada', 'success');
+      } else if (ds.detVarSelect !== undefined) {
+        const val = e.target.value;
+        const p = await db.pedidos.get(state.currentPedidoId);
+        const sync = shouldSyncStockForPedido(p);
+        if (val === '__custom__') {
+          await db.transaction('rw', [db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
+            if (sync && l.varianteId) {
+              const oldV = await db.variantes.get(l.varianteId);
+              if (oldV) {
+                const qty = Number(l.cantidad || 0);
+                const stockRes = Number(oldV.stock || 0) + qty;
+                await db.variantes.update(oldV.id, { stock: stockRes });
+                await registrarMovimientoStock({
+                  fecha: nowIso, articuloId: l.articuloId || null, varianteId: oldV.id,
+                  nombreArticulo: l.nombreArticulo, descripcionVariante: l.descripcionVariante || '',
+                  tipo: 'ajuste_manual', delta: qty, stockResultante: stockRes,
+                  referencia: p?.numero || '', nota: 'Variante desvinculada en pedido'
+                });
+              }
+            }
+            await db.lineasPedido.update(lId, { varianteId: null });
+          });
+          await recalcularAlertasStock(false);
+          showToast('Variante cambiada a texto libre', 'success');
+        } else {
+          const newVarId = Number(val);
+          if (newVarId && newVarId !== Number(l.varianteId)) {
+            await db.transaction('rw', [db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
+              const newV = await db.variantes.get(newVarId);
+              if (!newV) return;
+              const qty = Number(l.cantidad || 1);
+              if (sync) {
+                if (l.varianteId) {
+                  const oldV = await db.variantes.get(l.varianteId);
+                  if (oldV) {
+                    const sOld = Number(oldV.stock || 0) + qty;
+                    await db.variantes.update(oldV.id, { stock: sOld });
+                    await registrarMovimientoStock({
+                      fecha: nowIso, articuloId: l.articuloId || null, varianteId: oldV.id,
+                      nombreArticulo: l.nombreArticulo, descripcionVariante: `${oldV.talla} / ${oldV.color}`,
+                      tipo: 'ajuste_manual', delta: qty, stockResultante: sOld,
+                      referencia: p?.numero || '', nota: 'Cambio de variante en pedido'
+                    });
+                  }
+                }
+                const sNew = Number(newV.stock || 0) - qty;
+                await db.variantes.update(newV.id, { stock: sNew });
+                await registrarMovimientoStock({
+                  fecha: nowIso, articuloId: l.articuloId || null, varianteId: newV.id,
+                  nombreArticulo: l.nombreArticulo, descripcionVariante: `${newV.talla} / ${newV.color}`,
+                  tipo: 'ajuste_manual', delta: -qty, stockResultante: sNew,
+                  referencia: p?.numero || '', nota: 'Cambio de variante en pedido'
+                });
+              }
+              await db.lineasPedido.update(lId, {
+                varianteId: newV.id,
+                descripcionVariante: `${newV.talla} / ${newV.color}`
+              });
+            });
+            await recalcularAlertasStock(false);
+            showToast('Variante actualizada', 'success');
+          }
+        }
+      } else if (ds.detIva !== undefined) {
+        const iva = Math.max(0, Math.min(100, Number(e.target.value || 0)));
+        if (Number.isNaN(iva)) { e.target.value = String(l.tipoIVA ?? 21); return; }
+        await db.lineasPedido.update(lId, { tipoIVA: iva });
+        showToast('IVA de línea actualizado', 'success');
+      } else if (ds.detPrecio !== undefined) {
         const val = parseFloat(e.target.value);
         if (Number.isNaN(val)) { e.target.value = Number(l.precioUnitario || 0).toFixed(2); return; }
         await db.lineasPedido.update(lId, { precioUnitario: round2(val) });
         showToast('Precio actualizado en el pedido', 'success');
-      } else if (e.target.dataset.detCant !== undefined) {
+      } else if (ds.detCant !== undefined) {
         const oldQty = Number(l.cantidad || 1);
         const newQty = Math.max(1, parseInt(e.target.value || '1', 10) || 1);
         if (newQty === oldQty) { e.target.value = String(oldQty); return; }
         const diff = newQty - oldQty;
-        const nowIso = new Date().toISOString();
         await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
           const p = await db.pedidos.get(state.currentPedidoId);
-          if (l.varianteId) {
+          if (shouldSyncStockForPedido(p) && l.varianteId) {
             const v = await db.variantes.get(l.varianteId);
             if (v) {
               const stockRes = Number(v.stock || 0) - diff;
@@ -4949,7 +5251,7 @@ const PedidosModule = (() => {
       const nowIso = new Date().toISOString();
       await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
         const p = await db.pedidos.get(state.currentPedidoId);
-        if (l.varianteId) {
+        if (shouldSyncStockForPedido(p) && l.varianteId) {
           const v = await db.variantes.get(l.varianteId);
           if (v) {
             const qty = Number(l.cantidad || 0);

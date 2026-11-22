@@ -361,7 +361,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().id == existing().id
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'clienteId', 'nombreCliente', 'telefonoCliente', 'estado', 'metodoPago',
+            'numero', 'fecha', 'clienteId', 'nombreCliente', 'telefonoCliente', 'estado', 'metodoPago',
             'numeroFactura', 'fechaPago', 'fechaEnvio', 'fechaCompletado', 'notas',
             'descuentoTipo', 'descuentoValor', 'gastosEnvio', 'enBolsa', 'bolsaId',
             'devoluciones', 'historialEstados'
