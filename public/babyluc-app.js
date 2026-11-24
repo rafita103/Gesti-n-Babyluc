@@ -1743,6 +1743,9 @@ const InvoiceScannerModule = (() => {
   let imageBase64 = '';
   let mimeType = 'image/jpeg';
   let pagesImages = [];
+  let pdfTextPages = [];
+  let lastExtractionSource = 'gemini';
+  let lastRawText = '';
   let extracted = null;
   let cachedArts = [];
   let cachedCats = [];
@@ -1935,22 +1938,436 @@ const InvoiceScannerModule = (() => {
     if (s === 3) { nextBtn.disabled = false; syncScanEstadoUi(); }
   }
 
+  function setScanProgress(msg, sub = '') {
+    const mEl = document.getElementById('scan-spinner-msg');
+    const sEl = document.getElementById('scan-spinner-sub');
+    if (mEl && msg) mEl.textContent = msg;
+    if (sEl) sEl.textContent = sub || '';
+  }
+
+  function resizeImageFileToDataUrl(file, maxDim = 2000, quality = 0.88) {
+    return new Promise((resolve, reject) => {
+      const fallbackRead = () => {
+        const r = new FileReader();
+        r.onload = () => resolve({ dataUrl: String(r.result || ''), mimeType: file.type || 'image/jpeg' });
+        r.onerror = () => reject(new Error('No se pudo leer la imagen'));
+        r.readAsDataURL(file);
+      };
+      const objUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          if (!w || !h) { URL.revokeObjectURL(objUrl); return fallbackRead(); }
+          const scale = Math.min(1, maxDim / Math.max(w, h));
+          const tw = Math.max(1, Math.round(w * scale));
+          const th = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = tw;
+          canvas.height = th;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, tw, th);
+          ctx.drawImage(img, 0, 0, tw, th);
+          URL.revokeObjectURL(objUrl);
+          resolve({ dataUrl: canvas.toDataURL('image/jpeg', quality), mimeType: 'image/jpeg' });
+        } catch {
+          URL.revokeObjectURL(objUrl);
+          fallbackRead();
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        fallbackRead();
+      };
+      img.src = objUrl;
+    });
+  }
+
+  function preprocessImageForOcr(dataUrl) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let w = img.naturalWidth || img.width;
+          let h = img.naturalHeight || img.height;
+          const targetMinW = w < 1400 ? Math.min(2000, Math.round(w * (1600 / Math.max(1, w)))) : Math.min(2200, w);
+          const scale = targetMinW / Math.max(1, w);
+          const tw = Math.max(1, Math.round(w * scale));
+          const th = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = tw;
+          canvas.height = th;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, tw, th);
+          ctx.filter = 'grayscale(100%) contrast(135%) brightness(104%)';
+          ctx.drawImage(img, 0, 0, tw, th);
+          resolve(canvas.toDataURL('image/png'));
+        } catch {
+          resolve(dataUrl);
+        }
+      };
+      img.onerror = () => resolve(dataUrl);
+      img.src = dataUrl;
+    });
+  }
+
+  async function extractPdfPageLines(page) {
+    const content = await page.getTextContent();
+    const rows = new Map();
+    for (const item of (content?.items || [])) {
+      const str = String(item?.str || '').trim();
+      if (!str) continue;
+      const x = Number(item.transform?.[4] || 0);
+      const y = Math.round(Number(item.transform?.[5] || 0) / 3) * 3;
+      if (!rows.has(y)) rows.set(y, []);
+      rows.get(y).push({ x, str });
+    }
+    return [...rows.entries()]
+      .sort((a, b) => b[0] - a[0])
+      .map(([, items]) => items.sort((a, b) => a.x - b.x).map(it => it.str).join('  ').replace(/\s{3,}/g, '  ').trim())
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  let tesseractPromise = null;
+  function loadTesseract() {
+    if (window.Tesseract) return Promise.resolve(window.Tesseract);
+    if (tesseractPromise) return tesseractPromise;
+    const urls = [
+      'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js',
+      'https://unpkg.com/tesseract.js@5/dist/tesseract.min.js'
+    ];
+    tesseractPromise = new Promise((resolve, reject) => {
+      const tryNext = (idx) => {
+        if (idx >= urls.length) {
+          tesseractPromise = null;
+          return reject(new Error('No se pudo descargar el motor OCR. Revisa tu conexión a internet.'));
+        }
+        const s = document.createElement('script');
+        s.src = urls[idx];
+        s.async = true;
+        s.onload = () => {
+          if (window.Tesseract) resolve(window.Tesseract);
+          else tryNext(idx + 1);
+        };
+        s.onerror = () => {
+          s.remove();
+          tryNext(idx + 1);
+        };
+        document.head.appendChild(s);
+      };
+      tryNext(0);
+    });
+    return tesseractPromise;
+  }
+
+  function parseEuroNum(raw) {
+    let s = String(raw || '').trim().replace(/[€\s]/g, '');
+    if (!s) return NaN;
+    if (s.includes(',') && s.includes('.')) {
+      if (s.lastIndexOf(',') > s.lastIndexOf('.')) s = s.replace(/\./g, '').replace(',', '.');
+      else s = s.replace(/,/g, '');
+    } else if (s.includes(',')) {
+      s = s.replace(',', '.');
+    }
+    const n = parseFloat(s);
+    return Number.isFinite(n) ? n : NaN;
+  }
+
+  async function parseSpanishInvoiceText(rawText) {
+    const text = String(rawText || '');
+    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const [allProvs, emp] = await Promise.all([db.proveedores.toArray(), db.empresa.get(1)]);
+    const ownCif = normKey(emp?.cif || '');
+    const ownName = normKey(emp?.nombre || 'babyluc');
+
+    // CIF / NIF
+    const cifMatches = text.match(/\b([A-HJNP-SUVW]\d{7}[0-9A-J]|\d{8}[A-Z]|[XYZ]\d{7}[A-Z])\b/gi) || [];
+    let provCif = '';
+    for (const cand of cifMatches) {
+      if (ownCif && normKey(cand) === ownCif) continue;
+      provCif = cand.toUpperCase();
+      break;
+    }
+
+    // Proveedor conocido en BD
+    let matchedProv = allProvs.find(p => provCif && p.CIF && normKey(p.CIF) === normKey(provCif));
+    if (!matchedProv) {
+      const fullNorm = normKey(text);
+      matchedProv = allProvs.find(p => p.nombre && normKey(p.nombre).length >= 3 && fullNorm.includes(normKey(p.nombre)));
+    }
+    let provNombre = matchedProv?.nombre || '';
+    if (!provCif && matchedProv?.CIF) provCif = matchedProv.CIF;
+    if (!provNombre) {
+      const skipHeaderRx = /^(factura|albar[aá]n|fecha|n[º°o.]|cif|nif|cliente|direcci[oó]n|tel[eé]fono|email|p[aá]gina|concepto|descripci[oó]n|ref|cantidad|unidades|precio|importe|total|base|iva)/i;
+      for (const l of lines.slice(0, 12)) {
+        const cleanL = l.replace(/[|]+/g, ' ').trim();
+        if (cleanL.length < 3 || cleanL.length > 70) continue;
+        if (skipHeaderRx.test(cleanL)) continue;
+        if (ownName && normKey(cleanL).includes(ownName)) continue;
+        if (/^\d[\d\s\/\-.,€%]+$/.test(cleanL)) continue;
+        provNombre = cleanL;
+        break;
+      }
+    }
+
+    // Número de factura
+    let numeroFactura = '';
+    const numPatterns = [
+      /(?:n[º°o.]*\s*(?:de\s*)?factura|factura\s*(?:n[º°o.]*|num\.?|#|:)|fra\.?\s*(?:n[º°o.]*|:))\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\/\-_.]{1,30})/i,
+      /(?:albar[aá]n|documento|pedido)\s*(?:n[º°o.]*|#|:)\s*([A-Z0-9][A-Z0-9\/\-_.]{2,30})/i
+    ];
+    for (const rx of numPatterns) {
+      const m = text.match(rx);
+      if (m && m[1] && !/^(fecha|cliente|cif|nif|iva|total)$/i.test(m[1])) {
+        numeroFactura = m[1].trim();
+        break;
+      }
+    }
+
+    // Fecha (DD/MM/YYYY o YYYY-MM-DD o texto español)
+    let fecha = new Date().toISOString().slice(0, 10);
+    const ymdRx = /\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b/;
+    const dmyRx = /\b(0?[1-9]|[12]\d|3[01])[\/\-.](0?[1-9]|1[0-2])[\/\-.](20\d{2})\b/;
+    const mesesEs = { enero: '01', febrero: '02', marzo: '03', abril: '04', mayo: '05', junio: '06', julio: '07', agosto: '08', septiembre: '09', setiembre: '09', octubre: '10', noviembre: '11', diciembre: '12' };
+    const textDateRx = /\b(0?[1-9]|[12]\d|3[01])\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)\s+(?:de\s+|del\s+)?(20\d{2})\b/i;
+    const dateLine = lines.find(l => /fecha/i.test(l) && (dmyRx.test(l) || ymdRx.test(l) || textDateRx.test(l))) || text;
+    if (dmyRx.test(dateLine)) {
+      const m = dateLine.match(dmyRx);
+      fecha = `${m[3]}-${String(m[2]).padStart(2, '0')}-${String(m[1]).padStart(2, '0')}`;
+    } else if (ymdRx.test(dateLine)) {
+      const m = dateLine.match(ymdRx);
+      fecha = `${m[1]}-${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}`;
+    } else if (textDateRx.test(dateLine)) {
+      const m = dateLine.match(textDateRx);
+      const mm = mesesEs[m[2].toLowerCase()] || '01';
+      fecha = `${m[3]}-${mm}-${String(m[1]).padStart(2, '0')}`;
+    }
+
+    const tallasCat = (Array.isArray(emp?.tallasCatalogo) && emp.tallasCatalogo.length ? emp.tallasCatalogo : DEFAULT_TALLAS_CATALOGO)
+      .slice().sort((a, b) => b.length - a.length);
+    const coloresCat = (Array.isArray(emp?.coloresCatalogo) && emp.coloresCatalogo.length ? emp.coloresCatalogo : DEFAULT_COLORES_CATALOGO)
+      .slice().sort((a, b) => b.length - a.length);
+    const hasRe = /(recargo|r\.?\s*e\.?|5[.,]2\s*%)/i.test(text);
+
+    // Extraer totales globales si aparecen
+    const extractAmountAfter = (rx) => {
+      for (const l of lines) {
+        if (!rx.test(l)) continue;
+        const nums = l.match(/\d{1,4}(?:[.,]\d{3})*[.,]\d{2}/g);
+        if (nums && nums.length) return parseEuroNum(nums[nums.length - 1]);
+      }
+      return 0;
+    };
+    const subtotal = extractAmountAfter(/base\s*imponible|subtotal/i);
+    const totalIVA = extractAmountAfter(/\biva\b|cuota\s*iva/i);
+    const totalRE = extractAmountAfter(/recargo|r\.?\s*e\.?/i);
+    const total = extractAmountAfter(/total\s*(?:factura|a\s*pagar|eur|€)?$/i) || extractAmountAfter(/\btotal\b/i);
+
+    const ignoreLineRx = /(base\s*imponible|subtotal|cuota\s*iva|\btotal\b|recargo\s*(?:de\s*)?equiv|forma\s*de\s*pago|transferencia|iban|bic|swift|vencimiento|registro\s*mercantil|tomo|folio|hoja|p[aá]gina\s*\d|observaciones|tel[eé]fono|e-?mail|www\.|http|c\.?p\.?\s*\d{5}|nif|cif|cliente|domicilio|direcci[oó]n\s*:)/i;
+    const headerLineRx = /^(?:ref(?:erencia)?|c[oó]d(?:igo)?|art[ií]culo|descripci[oó]n|concepto).*(?:precio|importe|total|cant)/i;
+
+    const articulos = [];
+    for (const rawL of lines) {
+      if (rawL.length < 4 || ignoreLineRx.test(rawL) || headerLineRx.test(rawL)) continue;
+      if (ownName && normKey(rawL).includes(ownName)) continue;
+
+      const decMatches = [...rawL.matchAll(/(?:^|\s)(\d{1,4}(?:[.,]\d{3})*[.,]\d{2})(?=\s*(?:€|eur)?(?:\s|$))/gi)].map(m => ({
+        raw: m[1],
+        val: parseEuroNum(m[1]),
+        idx: m.index
+      })).filter(x => Number.isFinite(x.val) && x.val > 0 && x.val < 50000);
+
+      if (!decMatches.length) continue;
+
+      // Buscar posible cantidad entera antes de los precios
+      const firstPriceIdx = decMatches[0].idx ?? rawL.length;
+      const beforePrice = rawL.slice(0, firstPriceIdx).trim();
+      let cantidad = 1;
+      let descArea = beforePrice;
+
+      const qtyEndMatch = descArea.match(/(?:^|\s)(\d{1,3})\s*(?:uds?\.?|u\.?|x)?$/i);
+      const qtyStartMatch = descArea.match(/^(\d{1,3})\s*[x×]?\s+/i);
+
+      let unitPrice = decMatches[0].val;
+      let lineTotal = decMatches[decMatches.length - 1].val;
+
+      if (qtyEndMatch) {
+        const qCand = parseInt(qtyEndMatch[1], 10);
+        if (qCand >= 1 && qCand <= 500) {
+          cantidad = qCand;
+          descArea = descArea.slice(0, qtyEndMatch.index).trim();
+        }
+      } else if (qtyStartMatch && decMatches.length >= 1) {
+        const qCand = parseInt(qtyStartMatch[1], 10);
+        if (qCand >= 1 && qCand <= 500) {
+          cantidad = qCand;
+          descArea = descArea.slice(qtyStartMatch[0].length).trim();
+        }
+      }
+
+      if (decMatches.length >= 2) {
+        if (Math.abs(round2(cantidad * decMatches[0].val) - lineTotal) <= 0.05) {
+          unitPrice = decMatches[0].val;
+        } else if (cantidad > 1 && Math.abs(round2(lineTotal / cantidad) - decMatches[0].val) <= 0.05) {
+          unitPrice = decMatches[0].val;
+        } else if (cantidad === 1) {
+          const inferredQty = Math.round(lineTotal / decMatches[0].val);
+          if (inferredQty >= 1 && inferredQty <= 200 && Math.abs(round2(inferredQty * decMatches[0].val) - lineTotal) <= 0.05) {
+            cantidad = inferredQty;
+            unitPrice = decMatches[0].val;
+          } else {
+            unitPrice = decMatches[0].val;
+          }
+        } else {
+          unitPrice = round2(lineTotal / cantidad);
+        }
+      } else if (cantidad > 1) {
+        unitPrice = round2(lineTotal / cantidad);
+      }
+
+      // Referencia al inicio de la línea (código alfanumérico con dígito)
+      let referencia = '';
+      const refM = descArea.match(/^([A-Z0-9][A-Z0-9\-_.\/]{2,18})\s+(.+)$/i);
+      if (refM && /\d/.test(refM[1])) {
+        referencia = refM[1].trim();
+        descArea = refM[2].trim();
+      }
+
+      // Detectar talla y color si aparecen en la descripción
+      let talla = 'Única';
+      let color = 'Estándar';
+      for (const t of tallasCat) {
+        const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const rxT = new RegExp(`(?:^|[\\s(\\[,\\-/])(?:talla[:\\s]*)?(${escaped})(?=$|[\\s)\\],\\-/])`, 'i');
+        if (rxT.test(descArea)) {
+          talla = t;
+          descArea = descArea.replace(rxT, ' ').replace(/\s{2,}/g, ' ').trim();
+          break;
+        }
+      }
+      for (const c of coloresCat) {
+        const escaped = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const rxC = new RegExp(`(?:^|[\\s(\\[,\\-/])(?:color[:\\s]*)?(${escaped})(?=$|[\\s)\\],\\-/])`, 'i');
+        if (rxC.test(descArea)) {
+          color = c;
+          descArea = descArea.replace(rxC, ' ').replace(/\s{2,}/g, ' ').trim();
+          break;
+        }
+      }
+
+      descArea = descArea.replace(/^[\-\s•·|]+|[\-\s•·|%]+$/g, '').replace(/\s{2,}/g, ' ').trim();
+      if (!descArea || descArea.length < 2) continue;
+      if (/^(portes|env[ií]o|descuento)\b/i.test(descArea) && unitPrice <= 0) continue;
+
+      articulos.push({
+        referencia,
+        descripcion: descArea,
+        cantidad,
+        precioUnitario: round2(unitPrice),
+        tipoIVA: 21,
+        recargoeEquivalencia: hasRe ? 5.2 : 5.2,
+        talla,
+        color
+      });
+    }
+
+    return {
+      proveedor: { nombre: provNombre, cif: provCif },
+      numeroFactura,
+      fecha,
+      articulos,
+      subtotal: subtotal || 0,
+      totalIVA: totalIVA || 0,
+      totalRE: totalRE || 0,
+      total: total || 0
+    };
+  }
+
+  async function extractLocallyInBrowser() {
+    document.getElementById('scan-spinner').classList.remove('hidden');
+    document.getElementById('scan-error-box').classList.add('hidden');
+    try {
+      const embeddedPdfText = pdfTextPages.map(t => String(t || '').trim()).filter(Boolean).join('\n\n');
+      let combinedText = '';
+      if (embeddedPdfText.replace(/\s+/g, '').length >= 30) {
+        lastExtractionSource = 'local-pdf';
+        setScanProgress('Extrayendo datos del PDF...', 'Lectura directa del texto del documento');
+        combinedText = embeddedPdfText;
+      } else {
+        lastExtractionSource = 'local-ocr';
+        setScanProgress('Preparando lectura OCR en tu dispositivo...', 'Descargando idioma español (solo la primera vez)');
+        const Tesseract = await loadTesseract();
+        const pageTexts = [];
+        for (let i = 0; i < pagesImages.length; i++) {
+          setScanProgress(`Leyendo imagen ${i + 1} de ${pagesImages.length}...`, 'Iniciando reconocimiento de texto (OCR)');
+          const preUrl = await preprocessImageForOcr(pagesImages[i].dataUrl);
+          const result = await Tesseract.recognize(preUrl, 'spa', {
+            logger: (m) => {
+              if (m?.status === 'recognizing text' && typeof m.progress === 'number') {
+                setScanProgress(
+                  `Leyendo página ${i + 1} de ${pagesImages.length}...`,
+                  `Reconocimiento de texto: ${Math.round(m.progress * 100)}%`
+                );
+              }
+            }
+          });
+          if (result?.data?.text) pageTexts.push(result.data.text);
+        }
+        combinedText = pageTexts.join('\n\n').trim();
+      }
+
+      lastRawText = combinedText;
+      if (!combinedText || combinedText.replace(/\s+/g, '').length < 5) {
+        throw new Error('No se detectó texto legible en el documento. Prueba con una foto más nítida o añade la factura manualmente en Proveedores.');
+      }
+
+      extracted = await parseSpanishInvoiceText(combinedText);
+      if (!Array.isArray(extracted.articulos) || extracted.articulos.length === 0) {
+        extracted.articulos = [{
+          referencia: '',
+          descripcion: '',
+          cantidad: 1,
+          precioUnitario: 0,
+          tipoIVA: 21,
+          recargoeEquivalencia: 5.2,
+          talla: 'Única',
+          color: 'Estándar'
+        }];
+      }
+      await populateStep3();
+      setStep(3);
+    } catch (err) {
+      document.getElementById('scan-spinner').classList.add('hidden');
+      document.getElementById('scan-error-text').textContent = 'No se pudo leer la factura localmente: ' + (err?.message || err);
+      document.getElementById('scan-error-box').classList.remove('hidden');
+    }
+  }
+
   async function extractWithGemini() {
     document.getElementById('scan-spinner').classList.remove('hidden');
     document.getElementById('scan-error-box').classList.add('hidden');
+    setScanProgress('Analizando factura con Gemini...', pagesImages.length > 1 ? `Procesando ${pagesImages.length} páginas` : '');
+    lastExtractionSource = 'gemini';
+    lastRawText = '';
 
     try {
       const pagesPayload = pagesImages.map(p => ({
         imageBase64: p.dataUrl.includes(',') ? p.dataUrl.split(',')[1] : p.dataUrl,
         mimeType: p.mimeType || 'image/jpeg'
       }));
-      const resp = await fetch('/api/gemini/scan-invoice', {
+      const apiBase = String(window.__BABYLUC_API_BASE__ || '').replace(/\/+$/, '');
+      const resp = await fetch(`${apiBase}/api/gemini/scan-invoice`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pages: pagesPayload })
       });
-      if (resp.status === 404 || resp.status === 405) {
-        throw new Error('El escaneo automático con IA requiere el servidor activo (Node/AI Studio). En un despliegue estático como GitHub Pages puedes registrar la factura manualmente en Proveedores.');
+      const ct = String(resp.headers.get('content-type') || '').toLowerCase();
+      if (resp.status === 404 || resp.status === 405 || (resp.ok && !ct.includes('application/json'))) {
+        return await extractLocallyInBrowser();
       }
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(json?.error || `HTTP ${resp.status}`);
@@ -1958,6 +2375,9 @@ const InvoiceScannerModule = (() => {
       await populateStep3();
       setStep(3);
     } catch (err) {
+      if (err && err.name === 'TypeError') {
+        return await extractLocallyInBrowser();
+      }
       document.getElementById('scan-spinner').classList.add('hidden');
       document.getElementById('scan-error-text').textContent = 'No se pudo extraer la factura: ' + (err?.message || err);
       document.getElementById('scan-error-box').classList.remove('hidden');
@@ -1965,6 +2385,31 @@ const InvoiceScannerModule = (() => {
   }
 
   async function populateStep3() {
+    const modeBanner = document.getElementById('sc-mode-banner');
+    const modeText = document.getElementById('sc-mode-banner-text');
+    const rawToggle = document.getElementById('sc-toggle-raw-text');
+    const rawBox = document.getElementById('sc-raw-text-box');
+    const rawPre = document.getElementById('sc-raw-text-pre');
+    if (rawBox) rawBox.classList.add('hidden');
+    if (modeBanner && modeText) {
+      if (lastExtractionSource === 'local-pdf') {
+        modeBanner.classList.remove('hidden');
+        modeText.textContent = '📄 Extracción directa desde PDF en tu dispositivo (modo estático sin servidor). Revisa las líneas antes de guardar.';
+      } else if (lastExtractionSource === 'local-ocr') {
+        modeBanner.classList.remove('hidden');
+        modeText.textContent = '📷 Extracción local por OCR en tu dispositivo (modo estático sin servidor). Comprueba cantidades, precios y nombres.';
+      } else {
+        modeBanner.classList.add('hidden');
+        modeText.textContent = '';
+      }
+      if (rawToggle && rawPre) {
+        const hasRaw = Boolean(lastRawText && lastExtractionSource !== 'gemini');
+        rawToggle.classList.toggle('hidden', !hasRaw);
+        rawToggle.textContent = 'Ver texto detectado';
+        rawPre.textContent = lastRawText || '';
+      }
+    }
+
     document.getElementById('sc-prov-nombre').value = extracted?.proveedor?.nombre || '';
     document.getElementById('sc-prov-cif').value = extracted?.proveedor?.cif || '';
     document.getElementById('sc-num-factura').value = extracted?.numeroFactura || '';
@@ -2271,11 +2716,16 @@ const InvoiceScannerModule = (() => {
     const openScanner = () => {
       imageBase64 = '';
       pagesImages = [];
+      pdfTextPages = [];
+      lastExtractionSource = 'gemini';
+      lastRawText = '';
       extracted = null;
       document.getElementById('scan-preview-box').classList.add('hidden');
       document.getElementById('scan-preview-info')?.classList.add('hidden');
       document.getElementById('scan-preview-pages')?.classList.add('hidden');
       document.getElementById('sc-dup-warning')?.classList.add('hidden');
+      document.getElementById('sc-mode-banner')?.classList.add('hidden');
+      document.getElementById('sc-raw-text-box')?.classList.add('hidden');
       document.getElementById('scan-input-img').value = '';
       document.getElementById('scan-input-pdf').value = '';
       setStep(1);
@@ -2285,17 +2735,20 @@ const InvoiceScannerModule = (() => {
     document.getElementById('btn-prov-escanear-factura')?.addEventListener('click', openScanner);
     document.getElementById('scan-close').addEventListener('click', () => document.getElementById('modal-scan-factura').classList.add('hidden'));
 
-    document.getElementById('scan-input-img').addEventListener('change', (e) => {
+    document.getElementById('scan-input-img').addEventListener('change', async (e) => {
       const f = e.target.files[0]; if (!f) return;
-      mimeType = f.type || 'image/jpeg';
-      const r = new FileReader();
-      r.onload = () => {
-        imageBase64 = r.result;
+      showGlobalSpinner('Preparando imagen...');
+      try {
+        const res = await resizeImageFileToDataUrl(f);
+        mimeType = res.mimeType || 'image/jpeg';
+        imageBase64 = res.dataUrl;
         pagesImages = [{ dataUrl: imageBase64, mimeType }];
+        pdfTextPages = [];
         renderPagesPreview();
         setStep(1);
-      };
-      r.readAsDataURL(f);
+      } catch (err) {
+        showToast('Error al cargar la imagen: ' + (err?.message || err), 'error');
+      } finally { hideGlobalSpinner(); }
     });
 
     document.getElementById('scan-input-pdf').addEventListener('change', async (e) => {
@@ -2306,6 +2759,7 @@ const InvoiceScannerModule = (() => {
         const pdf = await window.pdfjsLib.getDocument({ data: buf }).promise;
         const maxPages = Math.min(pdf.numPages, 10);
         const rendered = [];
+        const textPages = [];
         for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
           const page = await pdf.getPage(pageNum);
           const vp = page.getViewport({ scale: 1.65 });
@@ -2314,9 +2768,15 @@ const InvoiceScannerModule = (() => {
           canvas.height = vp.height;
           await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
           rendered.push({ dataUrl: canvas.toDataURL('image/jpeg', 0.86), mimeType: 'image/jpeg' });
+          try {
+            textPages.push(await extractPdfPageLines(page));
+          } catch {
+            textPages.push('');
+          }
         }
         mimeType = 'image/jpeg';
         pagesImages = rendered;
+        pdfTextPages = textPages;
         imageBase64 = rendered[0]?.dataUrl || '';
         renderPagesPreview(pdf.numPages);
         setStep(1);
@@ -2343,6 +2803,14 @@ const InvoiceScannerModule = (() => {
 
     ['sc-prov-nombre', 'sc-prov-cif', 'sc-num-factura'].forEach(fid => {
       document.getElementById(fid)?.addEventListener('input', checkDuplicateInvoice);
+    });
+
+    document.getElementById('sc-toggle-raw-text')?.addEventListener('click', () => {
+      const box = document.getElementById('sc-raw-text-box');
+      const btn = document.getElementById('sc-toggle-raw-text');
+      if (!box || !btn) return;
+      const hidden = box.classList.toggle('hidden');
+      btn.textContent = hidden ? 'Ver texto detectado' : 'Ocultar texto detectado';
     });
 
     const onRuleChanged = () => {
@@ -2384,6 +2852,7 @@ const InvoiceScannerModule = (() => {
     });
     document.getElementById('scan-btn-back').addEventListener('click', () => setStep(1));
     document.getElementById('scan-btn-retry').addEventListener('click', extractWithGemini);
+    document.getElementById('scan-btn-local-ocr')?.addEventListener('click', extractLocallyInBrowser);
     document.getElementById('sc-add-linea').addEventListener('click', () => {
       extracted.articulos.push({
         descripcion: '',

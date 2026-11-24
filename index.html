@@ -1435,15 +1435,27 @@
         <div id="scan-step-2" class="hidden py-12 text-center space-y-4">
           <div id="scan-spinner" class="space-y-3">
             <div class="w-10 h-10 border-4 border-[#B6BEB2] border-t-transparent rounded-full animate-spin mx-auto"></div>
-            <p class="font-semibold text-gray-700">Analizando factura con Gemini...</p>
+            <p id="scan-spinner-msg" class="font-semibold text-gray-700">Analizando factura con Gemini...</p>
+            <p id="scan-spinner-sub" class="text-xs text-gray-500"></p>
           </div>
           <div id="scan-error-box" class="hidden space-y-3">
             <p id="scan-error-text" class="text-sm text-red-600 font-medium"></p>
-            <button id="scan-btn-retry" type="button" class="px-5 py-2 rounded-xl bg-[#B6BEB2] text-gray-900 font-semibold text-sm cursor-pointer">Reintentar extracción</button>
+            <div class="flex flex-wrap justify-center gap-2">
+              <button id="scan-btn-retry" type="button" class="px-5 py-2 rounded-xl bg-[#B6BEB2] text-gray-900 font-semibold text-sm cursor-pointer">Reintentar extracción</button>
+              <button id="scan-btn-local-ocr" type="button" class="px-5 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-50 text-gray-800 font-semibold text-sm cursor-pointer">Leer localmente (OCR)</button>
+            </div>
           </div>
         </div>
         <!-- Paso 3 -->
         <div id="scan-step-3" class="hidden space-y-4">
+          <div id="sc-mode-banner" class="hidden px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-900 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <span id="sc-mode-banner-text"></span>
+            <button id="sc-toggle-raw-text" type="button" class="hidden px-2.5 py-1 rounded-lg bg-white border border-blue-200 text-blue-900 font-semibold cursor-pointer self-start sm:self-auto">Ver texto detectado</button>
+          </div>
+          <div id="sc-raw-text-box" class="hidden bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-1.5">
+            <p class="text-[11px] font-semibold text-gray-600">Texto detectado en el documento (puedes copiar referencias o importes de aquí):</p>
+            <pre id="sc-raw-text-pre" class="text-[11px] text-gray-700 whitespace-pre-wrap font-mono max-h-40 overflow-y-auto bg-white p-2.5 rounded-lg border border-gray-200"></pre>
+          </div>
           <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-gray-50 p-4 rounded-xl border border-gray-200">
             <div><label class="block text-xs font-semibold text-gray-600">Proveedor</label><input id="sc-prov-nombre" type="text" class="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg bg-white text-xs" /></div>
             <div><label class="block text-xs font-semibold text-gray-600">CIF</label><input id="sc-prov-cif" type="text" class="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg bg-white text-xs" /></div>
