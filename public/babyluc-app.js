@@ -4183,11 +4183,62 @@ const PedidosModule = (() => {
     filters: { search: '', estado: '', metodo: '', desde: '', hasta: '' },
     currentPedidoId: null, returnToClienteId: null, currentWhatsAppMsg: '',
     wizStep: 1, wizCliente: null, wizLineas: [], wizSelectedArt: null, wizActiveBolsa: null,
-    wizCatalogo: [], wizVariantesMap: new Map(), wizCreatedPedidoId: null,
+    wizCatalogo: [], wizVariantesMap: new Map(), wizCreatedPedidoId: null, wizSaving: false,
     pagoPedidoId: null, pagoMethod: null, detSelectedArt: null,
     cerrarBolsaKey: null, bolsaPayMethod: null,
     detEditMode: false, detSyncStock: true
   };
+
+  async function nextSafePedidoNumero(emp, año) {
+    const añoC = String(año).slice(-2);
+    const ult = emp?.ultimoNumeroPedido || { año, numero: 0 };
+    let maxExisting = 0;
+    const re = new RegExp(`^BLC-${añoC}(\\d+)$`, 'i');
+    const allPeds = await db.pedidos.toArray();
+    const existingNums = new Set();
+    for (const p of allPeds) {
+      const numStr = String(p?.numero || '').trim();
+      if (numStr) existingNums.add(numStr.toUpperCase());
+      const m = numStr.match(re);
+      if (m) {
+        const val = Number(m[1]);
+        if (Number.isFinite(val) && val > maxExisting) maxExisting = val;
+      }
+    }
+    const base = Number(ult?.año) === año ? Number(ult?.numero || 0) : 0;
+    let sig = Math.max(Number.isFinite(base) ? base : 0, maxExisting) + 1;
+    let numGen = `BLC-${añoC}${String(sig).padStart(4, '0')}`;
+    while (existingNums.has(numGen.toUpperCase()) || (await db.pedidos.where('numero').equals(numGen).first())) {
+      sig++;
+      numGen = `BLC-${añoC}${String(sig).padStart(4, '0')}`;
+    }
+    return { sig, numGen };
+  }
+
+  async function nextSafeFacturaNumero(emp, año) {
+    const ult = emp?.ultimoNumeroFactura || { año, numero: 0 };
+    let maxExisting = 0;
+    const re = new RegExp(`^FAC-${año}-(\\d+)$`, 'i');
+    const allPeds = await db.pedidos.toArray();
+    const existingFacs = new Set();
+    for (const p of allPeds) {
+      const facStr = String(p?.numeroFactura || '').trim();
+      if (facStr) existingFacs.add(facStr.toUpperCase());
+      const m = facStr.match(re);
+      if (m) {
+        const val = Number(m[1]);
+        if (Number.isFinite(val) && val > maxExisting) maxExisting = val;
+      }
+    }
+    const base = Number(ult?.año) === año ? Number(ult?.numero || 0) : 0;
+    let sig = Math.max(Number.isFinite(base) ? base : 0, maxExisting) + 1;
+    let numFac = `FAC-${año}-${String(sig).padStart(4, '0')}`;
+    while (existingFacs.has(numFac.toUpperCase())) {
+      sig++;
+      numFac = `FAC-${año}-${String(sig).padStart(4, '0')}`;
+    }
+    return { sig, numFac };
+  }
 
   function toDateInputValue(iso) {
     if (!iso) return '';
@@ -4700,81 +4751,160 @@ const PedidosModule = (() => {
   }
 
   async function saveWizardPedido() {
-    const nowIso = new Date().toISOString();
-    const año = new Date().getFullYear();
-    const añoC = String(año).slice(-2);
-    const notas = document.getElementById('wiz-notas').value.trim();
-    const dejarEnBolsa = Boolean(document.getElementById('wiz-dejar-en-bolsa')?.checked);
-    const bolsaId = dejarEnBolsa
-      ? (state.wizActiveBolsa?.bolsaId || `BOLSA-${state.wizCliente?.id || 'C'}-${Date.now()}`)
-      : null;
-    let newId = null, numGen = '';
+    if (state.wizSaving) return;
+    if (!state.wizCliente || state.wizCliente.id === undefined || state.wizCliente.id === null) {
+      showToast('Selecciona un cliente antes de crear el pedido', 'warning');
+      setWizStep(1);
+      return;
+    }
+    if (!Array.isArray(state.wizLineas) || state.wizLineas.length === 0) {
+      showToast('Añade al menos un artículo antes de confirmar', 'warning');
+      setWizStep(2);
+      return;
+    }
 
-    await db.transaction('rw', [db.empresa, db.pedidos, db.lineasPedido, db.articulos, db.variantes, db.movimientos_stock], async () => {
-      const emp = (await db.empresa.get(1)) || { id: 1, ivaDefecto: 21 };
-      const ult = emp.ultimoNumeroPedido || { año, numero: 0 };
-      const sig = (ult.año === año ? Number(ult.numero || 0) : 0) + 1;
-      numGen = `BLC-${añoC}${String(sig).padStart(4, '0')}`;
-      await db.empresa.put({ ...emp, id: 1, ultimoNumeroPedido: { año, numero: sig } });
+    const btnConfirm = document.getElementById('wiz-guardar-final');
+    const prevBtnText = btnConfirm ? btnConfirm.textContent : 'Confirmar y crear pedido';
+    state.wizSaving = true;
+    if (btnConfirm) {
+      btnConfirm.disabled = true;
+      btnConfirm.textContent = 'Creando pedido...';
+    }
+    showGlobalSpinner('Creando pedido...');
 
-      newId = await db.pedidos.add({
-        numero: numGen, clienteId: state.wizCliente.id, nombreCliente: state.wizCliente.nombre || '',
-        telefonoCliente: state.wizCliente.telefono || '', fecha: nowIso, estado: 'pendiente_pago',
-        enBolsa: dejarEnBolsa, bolsaId,
-        metodoPago: null, numeroFactura: null, fechaPago: null, fechaEnvio: null, fechaCompletado: null,
-        notas,
-        descuentoTipo: null,
-        descuentoValor: 0,
-        gastosEnvio: 0,
-        devoluciones: [],
-        historialEstados: [{ estado: 'pendiente_pago', fecha: nowIso, nota: dejarEnBolsa ? 'Pedido creado y guardado en bolsa abierta' : 'Pedido creado' }]
-      });
+    try {
+      const nowIso = new Date().toISOString();
+      const año = new Date().getFullYear();
+      const notas = (document.getElementById('wiz-notas')?.value || '').trim();
+      const dejarEnBolsa = Boolean(document.getElementById('wiz-dejar-en-bolsa')?.checked);
+      const cliIdNum = Number(state.wizCliente.id);
+      const bolsaId = dejarEnBolsa
+        ? (state.wizActiveBolsa?.bolsaId || `BOLSA-${Number.isFinite(cliIdNum) ? cliIdNum : 'C'}-${Date.now()}`)
+        : null;
+      let newId = null, numGen = '';
 
-      for (const l of state.wizLineas) {
-        let artId = l.articuloId, varId = l.varianteId;
-        let stockRes = null;
-        if (l.esNuevo) {
-          stockRes = -Math.abs(l.cantidad);
-          artId = await db.articulos.add({ nombre: l.nombreArticulo, aliases: [], categoriaId: null, proveedorId: null, precioCompra: 0, precioVenta: l.precioUnitario, tipoIVA: l.tipoIVA, umbralAlerta: null, activo: true, fechaCreacion: nowIso });
-          varId = await db.variantes.add({ articuloId: artId, talla: l.talla, color: l.color, stock: stockRes });
-        } else if (varId) {
-          const v = await db.variantes.get(varId);
-          if (v) {
-            stockRes = Number(v.stock || 0) - l.cantidad;
-            await db.variantes.update(varId, { stock: stockRes });
+      await db.transaction('rw', [db.empresa, db.pedidos, db.lineasPedido, db.articulos, db.variantes, db.movimientos_stock], async () => {
+        const emp = (await db.empresa.get(1)) || { id: 1, ivaDefecto: 21 };
+        const { sig, numGen: nextNum } = await nextSafePedidoNumero(emp, año);
+        numGen = nextNum;
+        await db.empresa.put({ ...emp, id: 1, ultimoNumeroPedido: { año, numero: sig } });
+
+        newId = await db.pedidos.add({
+          numero: numGen,
+          clienteId: Number.isFinite(cliIdNum) ? cliIdNum : null,
+          nombreCliente: String(state.wizCliente.nombre || ''),
+          telefonoCliente: String(state.wizCliente.telefono || ''),
+          fecha: nowIso,
+          estado: 'pendiente_pago',
+          enBolsa: dejarEnBolsa,
+          bolsaId,
+          metodoPago: null,
+          numeroFactura: null,
+          fechaPago: null,
+          fechaEnvio: null,
+          fechaCompletado: null,
+          notas,
+          descuentoTipo: null,
+          descuentoValor: 0,
+          gastosEnvio: 0,
+          devoluciones: [],
+          historialEstados: [{ estado: 'pendiente_pago', fecha: nowIso, nota: dejarEnBolsa ? 'Pedido creado y guardado en bolsa abierta' : 'Pedido creado' }]
+        });
+
+        const ivaFallback = Number(emp?.ivaDefecto ?? 21);
+        for (const l of state.wizLineas) {
+          const cant = Number(l.cantidad || 0);
+          const precio = round2(Number(l.precioUnitario || 0));
+          const tipoIva = Number(l.tipoIVA ?? ivaFallback);
+          let artId = l.articuloId ? Number(l.articuloId) : null;
+          let varId = l.varianteId ? Number(l.varianteId) : null;
+          let stockRes = null;
+          if (l.esNuevo) {
+            stockRes = -Math.abs(cant);
+            const tallaStr = String(l.talla || 'Única').trim() || 'Única';
+            const colorStr = String(l.color || 'Estándar').trim() || 'Estándar';
+            artId = Number(await db.articulos.add({
+              nombre: String(l.nombreArticulo || 'Artículo').trim() || 'Artículo',
+              aliases: [],
+              categoriaId: null,
+              proveedorId: null,
+              precioCompra: 0,
+              precioVenta: precio,
+              tipoIVA: tipoIva,
+              umbralAlerta: null,
+              activo: true,
+              fechaCreacion: nowIso
+            }));
+            const exVar = await db.variantes.where('[articuloId+talla+color]').equals([artId, tallaStr, colorStr]).first();
+            if (exVar) {
+              varId = Number(exVar.id);
+              stockRes = Number(exVar.stock || 0) - Math.abs(cant);
+              await db.variantes.update(varId, { stock: stockRes });
+            } else {
+              varId = Number(await db.variantes.add({ articuloId: artId, talla: tallaStr, color: colorStr, stock: stockRes }));
+            }
+          } else if (varId && Number.isFinite(varId)) {
+            const v = await db.variantes.get(varId);
+            if (v) {
+              stockRes = Number(v.stock || 0) - cant;
+              await db.variantes.update(varId, { stock: stockRes });
+            }
+          }
+          await db.lineasPedido.add({
+            pedidoId: Number(newId),
+            articuloId: Number.isFinite(artId) ? artId : null,
+            varianteId: Number.isFinite(varId) ? varId : null,
+            nombreArticulo: String(l.nombreArticulo || 'Artículo'),
+            descripcionVariante: String(l.descripcionVariante || ''),
+            cantidad: cant,
+            precioUnitario: precio,
+            tipoIVA: tipoIva
+          });
+          if (artId || varId) {
+            await registrarMovimientoStock({
+              fecha: nowIso,
+              articuloId: Number.isFinite(artId) ? artId : null,
+              varianteId: Number.isFinite(varId) ? varId : null,
+              nombreArticulo: l.nombreArticulo,
+              descripcionVariante: l.descripcionVariante || '',
+              tipo: 'venta',
+              delta: -Math.abs(cant),
+              stockResultante: stockRes,
+              referencia: numGen,
+              nota: state.wizCliente?.nombre || ''
+            });
           }
         }
-        await db.lineasPedido.add({ pedidoId: newId, articuloId: artId, varianteId: varId, nombreArticulo: l.nombreArticulo, descripcionVariante: l.descripcionVariante, cantidad: l.cantidad, precioUnitario: l.precioUnitario, tipoIVA: l.tipoIVA });
-        if (artId || varId) {
-          await registrarMovimientoStock({
-            fecha: nowIso,
-            articuloId: artId,
-            varianteId: varId,
-            nombreArticulo: l.nombreArticulo,
-            descripcionVariante: l.descripcionVariante || '',
-            tipo: 'venta',
-            delta: -Math.abs(l.cantidad),
-            stockResultante: stockRes,
-            referencia: numGen,
-            nota: state.wizCliente?.nombre || ''
-          });
-        }
-      }
-    });
+      });
 
-    state.wizCreatedPedidoId = newId;
-    document.getElementById('wiz-created-numero').textContent = numGen;
-    const msgEl = document.getElementById('wiz-success-bolsa-msg');
-    if (msgEl) {
-      msgEl.textContent = dejarEnBolsa
-        ? 'Stock descontado. Guardado en bolsa abierta (Pendiente de pago).'
-        : 'Stock descontado y guardado como Pendiente de pago.';
+      state.wizCreatedPedidoId = newId;
+      document.getElementById('wiz-created-numero').textContent = numGen;
+      const msgEl = document.getElementById('wiz-success-bolsa-msg');
+      if (msgEl) {
+        msgEl.textContent = dejarEnBolsa
+          ? 'Stock descontado. Guardado en bolsa abierta (Pendiente de pago).'
+          : 'Stock descontado y guardado como Pendiente de pago.';
+      }
+      document.getElementById('wiz-confirm-body').classList.add('hidden');
+      document.getElementById('wiz-success-body').classList.remove('hidden');
+      showToast(`Pedido ${numGen} creado${dejarEnBolsa ? ' en bolsa abierta' : ''}`, 'success');
+      try {
+        await recalcularAlertasStock(false);
+        await loadListado();
+      } catch (refreshErr) {
+        console.warn('Error refrescando listado tras crear pedido:', refreshErr);
+      }
+    } catch (err) {
+      console.error('Error al crear pedido:', err);
+      showToast('No se pudo crear el pedido: ' + (err?.message || err), 'error');
+    } finally {
+      state.wizSaving = false;
+      hideGlobalSpinner();
+      if (btnConfirm) {
+        btnConfirm.disabled = false;
+        btnConfirm.textContent = prevBtnText;
+      }
     }
-    document.getElementById('wiz-confirm-body').classList.add('hidden');
-    document.getElementById('wiz-success-body').classList.remove('hidden');
-    showToast(`Pedido ${numGen} creado${dejarEnBolsa ? ' en bolsa abierta' : ''}`, 'success');
-    await recalcularAlertasStock(false);
-    await loadListado();
   }
 
   function buildPedidoWhatsAppResumen(p, lineas, tots, shopName = 'babyluc') {
@@ -5092,27 +5222,31 @@ const PedidosModule = (() => {
 
   async function confirmarPago() {
     if (!state.pagoMethod) return showToast('Elige un método de pago', 'warning');
-    const p = await db.pedidos.get(state.pagoPedidoId);
-    if (!p) return;
-    const nowIso = new Date().toISOString();
-    const año = new Date().getFullYear();
-    let numFac = p.numeroFactura || null;
-    await db.transaction('rw', [db.empresa, db.pedidos], async () => {
-      if (!numFac) {
-        const emp = (await db.empresa.get(1)) || { id: 1 };
-        const ult = emp.ultimoNumeroFactura || { año, numero: 0 };
-        const sig = (ult.año === año ? Number(ult.numero || 0) : 0) + 1;
-        numFac = `FAC-${año}-${String(sig).padStart(4, '0')}`;
-        await db.empresa.put({ ...emp, id: 1, ultimoNumeroFactura: { año, numero: sig } });
-      }
-      const hist = Array.isArray(p.historialEstados) ? [...p.historialEstados] : [];
-      hist.push({ estado: 'pagado', fecha: nowIso, nota: `Pago (${METODO_LABELS[state.pagoMethod]}) · Factura ${numFac}` });
-      await db.pedidos.update(p.id, { estado: 'pagado', metodoPago: state.pagoMethod, fechaPago: nowIso, numeroFactura: numFac, historialEstados: hist });
-    });
-    document.getElementById('modal-pedido-pago').classList.add('hidden');
-    showToast(`Pagado · Factura ${numFac}`, 'success');
-    await loadListado();
-    if (state.currentPedidoId === p.id) await renderDetalle();
+    try {
+      const p = await db.pedidos.get(state.pagoPedidoId);
+      if (!p) return;
+      const nowIso = new Date().toISOString();
+      const año = new Date().getFullYear();
+      let numFac = p.numeroFactura || null;
+      await db.transaction('rw', [db.empresa, db.pedidos], async () => {
+        if (!numFac) {
+          const emp = (await db.empresa.get(1)) || { id: 1 };
+          const { sig, numFac: nextFac } = await nextSafeFacturaNumero(emp, año);
+          numFac = nextFac;
+          await db.empresa.put({ ...emp, id: 1, ultimoNumeroFactura: { año, numero: sig } });
+        }
+        const hist = Array.isArray(p.historialEstados) ? [...p.historialEstados] : [];
+        hist.push({ estado: 'pagado', fecha: nowIso, nota: `Pago (${METODO_LABELS[state.pagoMethod]}) · Factura ${numFac}` });
+        await db.pedidos.update(p.id, { estado: 'pagado', metodoPago: state.pagoMethod, fechaPago: nowIso, numeroFactura: numFac, historialEstados: hist });
+      });
+      document.getElementById('modal-pedido-pago').classList.add('hidden');
+      showToast(`Pagado · Factura ${numFac}`, 'success');
+      await loadListado();
+      if (state.currentPedidoId === p.id) await renderDetalle();
+    } catch (err) {
+      console.error('Error al confirmar pago:', err);
+      showToast('No se pudo registrar el pago: ' + (err?.message || err), 'error');
+    }
   }
 
   async function cambiarEstadoSimple(id, est, nota) {
@@ -6198,117 +6332,118 @@ const PedidosModule = (() => {
 
     const nowIso = new Date().toISOString();
     const año = new Date().getFullYear();
-    const añoC = String(año).slice(-2);
     const pedIds = b.pedidos.map(p => p.id);
 
-    await db.transaction('rw', [db.empresa, db.pedidos, db.lineasPedido], async () => {
-      let emp = (await db.empresa.get(1)) || { id: 1, ivaDefecto: 21 };
-      const ivaDef = Number(emp.ivaDefecto || 21);
+    try {
+      await db.transaction('rw', [db.empresa, db.pedidos, db.lineasPedido], async () => {
+        let emp = (await db.empresa.get(1)) || { id: 1, ivaDefecto: 21 };
+        const ivaDef = Number(emp.ivaDefecto || 21);
 
-      if (addPorte) {
-        let targetPend = null;
-        for (const id of pedIds) {
-          const ped = await db.pedidos.get(id);
-          if (ped && ped.estado === 'pendiente_pago') targetPend = ped;
-        }
-        if (targetPend) {
-          await db.lineasPedido.add({
-            pedidoId: targetPend.id,
-            articuloId: null,
-            varianteId: null,
-            nombreArticulo: porteNombre,
-            descripcionVariante: 'Portes',
-            cantidad: 1,
-            precioUnitario: round2(portePrecio),
-            tipoIVA: ivaDef
-          });
-          const hist = [...(targetPend.historialEstados || []), { estado: targetPend.estado, fecha: nowIso, nota: `Porte añadido al cerrar bolsa (${porteNombre})` }];
-          await db.pedidos.update(targetPend.id, { historialEstados: hist });
-        } else {
-          const ultPed = emp.ultimoNumeroPedido || { año, numero: 0 };
-          const sigPed = (ultPed.año === año ? Number(ultPed.numero || 0) : 0) + 1;
-          const numGen = `BLC-${añoC}${String(sigPed).padStart(4, '0')}`;
-          emp = { ...emp, id: 1, ultimoNumeroPedido: { año, numero: sigPed } };
-          await db.empresa.put(emp);
-          const newPortePedId = await db.pedidos.add({
-            numero: numGen,
-            clienteId: b.clienteId,
-            nombreCliente: b.nombreCliente,
-            telefonoCliente: b.telefonoCliente,
-            fecha: nowIso,
-            estado: 'pendiente_pago',
-            enBolsa: true,
-            bolsaId: b.bolsaId || b.key,
-            metodoPago: null,
-            numeroFactura: null,
-            fechaPago: null,
-            fechaEnvio: null,
-            fechaCompletado: null,
-            notas: 'Portes de envío de bolsa acumulada',
-            descuentoTipo: null,
-            descuentoValor: 0,
-            gastosEnvio: 0,
-            devoluciones: [],
-            historialEstados: [{ estado: 'pendiente_pago', fecha: nowIso, nota: 'Pedido de portes creado al cerrar bolsa' }]
-          });
-          await db.lineasPedido.add({
-            pedidoId: newPortePedId,
-            articuloId: null,
-            varianteId: null,
-            nombreArticulo: porteNombre,
-            descripcionVariante: 'Portes',
-            cantidad: 1,
-            precioUnitario: round2(portePrecio),
-            tipoIVA: ivaDef
-          });
-          pedIds.push(newPortePedId);
-        }
-      }
-
-      if (marcarPagado) {
-        for (const id of pedIds) {
-          const ped = await db.pedidos.get(id);
-          if (!ped || ped.estado !== 'pendiente_pago') continue;
-          let numFac = ped.numeroFactura || null;
-          if (!numFac) {
-            const ultFac = emp.ultimoNumeroFactura || { año, numero: 0 };
-            const sigFac = (ultFac.año === año ? Number(ultFac.numero || 0) : 0) + 1;
-            numFac = `FAC-${año}-${String(sigFac).padStart(4, '0')}`;
-            emp = { ...emp, id: 1, ultimoNumeroFactura: { año, numero: sigFac } };
-            await db.empresa.put(emp);
+        if (addPorte) {
+          let targetPend = null;
+          for (const id of pedIds) {
+            const ped = await db.pedidos.get(id);
+            if (ped && ped.estado === 'pendiente_pago') targetPend = ped;
           }
-          const hist = [...(ped.historialEstados || []), { estado: 'pagado', fecha: nowIso, nota: `Pago bolsa (${METODO_LABELS[state.bolsaPayMethod]}) · Factura ${numFac}` }];
-          await db.pedidos.update(ped.id, {
-            estado: 'pagado',
-            metodoPago: state.bolsaPayMethod,
-            fechaPago: nowIso,
-            numeroFactura: numFac,
-            historialEstados: hist
-          });
+          if (targetPend) {
+            await db.lineasPedido.add({
+              pedidoId: targetPend.id,
+              articuloId: null,
+              varianteId: null,
+              nombreArticulo: porteNombre,
+              descripcionVariante: 'Portes',
+              cantidad: 1,
+              precioUnitario: round2(portePrecio),
+              tipoIVA: ivaDef
+            });
+            const hist = [...(targetPend.historialEstados || []), { estado: targetPend.estado, fecha: nowIso, nota: `Porte añadido al cerrar bolsa (${porteNombre})` }];
+            await db.pedidos.update(targetPend.id, { historialEstados: hist });
+          } else {
+            const { sig: sigPed, numGen } = await nextSafePedidoNumero(emp, año);
+            emp = { ...emp, id: 1, ultimoNumeroPedido: { año, numero: sigPed } };
+            await db.empresa.put(emp);
+            const newPortePedId = await db.pedidos.add({
+              numero: numGen,
+              clienteId: b.clienteId,
+              nombreCliente: b.nombreCliente,
+              telefonoCliente: b.telefonoCliente,
+              fecha: nowIso,
+              estado: 'pendiente_pago',
+              enBolsa: true,
+              bolsaId: b.bolsaId || b.key,
+              metodoPago: null,
+              numeroFactura: null,
+              fechaPago: null,
+              fechaEnvio: null,
+              fechaCompletado: null,
+              notas: 'Portes de envío de bolsa acumulada',
+              descuentoTipo: null,
+              descuentoValor: 0,
+              gastosEnvio: 0,
+              devoluciones: [],
+              historialEstados: [{ estado: 'pendiente_pago', fecha: nowIso, nota: 'Pedido de portes creado al cerrar bolsa' }]
+            });
+            await db.lineasPedido.add({
+              pedidoId: newPortePedId,
+              articuloId: null,
+              varianteId: null,
+              nombreArticulo: porteNombre,
+              descripcionVariante: 'Portes',
+              cantidad: 1,
+              precioUnitario: round2(portePrecio),
+              tipoIVA: ivaDef
+            });
+            pedIds.push(newPortePedId);
+          }
         }
-      }
 
-      if (marcarEnviado) {
-        for (const id of pedIds) {
-          const ped = await db.pedidos.get(id);
-          if (!ped) continue;
-          const hist = [...(ped.historialEstados || []), { estado: 'enviado', fecha: nowIso, nota: 'Bolsa cerrada y enviada en un único paquete' }];
-          await db.pedidos.update(ped.id, {
-            estado: 'enviado',
-            enBolsa: false,
-            fechaEnvio: nowIso,
-            historialEstados: hist
-          });
+        if (marcarPagado) {
+          for (const id of pedIds) {
+            const ped = await db.pedidos.get(id);
+            if (!ped || ped.estado !== 'pendiente_pago') continue;
+            let numFac = ped.numeroFactura || null;
+            if (!numFac) {
+              const { sig: sigFac, numFac: nextFac } = await nextSafeFacturaNumero(emp, año);
+              numFac = nextFac;
+              emp = { ...emp, id: 1, ultimoNumeroFactura: { año, numero: sigFac } };
+              await db.empresa.put(emp);
+            }
+            const hist = [...(ped.historialEstados || []), { estado: 'pagado', fecha: nowIso, nota: `Pago bolsa (${METODO_LABELS[state.bolsaPayMethod]}) · Factura ${numFac}` }];
+            await db.pedidos.update(ped.id, {
+              estado: 'pagado',
+              metodoPago: state.bolsaPayMethod,
+              fechaPago: nowIso,
+              numeroFactura: numFac,
+              historialEstados: hist
+            });
+          }
         }
-      }
-    });
 
-    document.getElementById('modal-cerrar-bolsa').classList.add('hidden');
-    showToast(marcarEnviado ? `Bolsa de ${b.nombreCliente} cerrada y enviada` : 'Bolsa actualizada correctamente', 'success');
-    await loadListado();
-    if (state.currentPedidoId && pedIds.includes(state.currentPedidoId)) await renderDetalle();
-    if (b.clienteId && !document.getElementById('clientes-subview-ficha')?.classList.contains('hidden')) {
-      await ClientesModule.openFicha(b.clienteId);
+        if (marcarEnviado) {
+          for (const id of pedIds) {
+            const ped = await db.pedidos.get(id);
+            if (!ped) continue;
+            const hist = [...(ped.historialEstados || []), { estado: 'enviado', fecha: nowIso, nota: 'Bolsa cerrada y enviada en un único paquete' }];
+            await db.pedidos.update(ped.id, {
+              estado: 'enviado',
+              enBolsa: false,
+              fechaEnvio: nowIso,
+              historialEstados: hist
+            });
+          }
+        }
+      });
+
+      document.getElementById('modal-cerrar-bolsa').classList.add('hidden');
+      showToast(marcarEnviado ? `Bolsa de ${b.nombreCliente} cerrada y enviada` : 'Bolsa actualizada correctamente', 'success');
+      await loadListado();
+      if (state.currentPedidoId && pedIds.includes(state.currentPedidoId)) await renderDetalle();
+      if (b.clienteId && !document.getElementById('clientes-subview-ficha')?.classList.contains('hidden')) {
+        await ClientesModule.openFicha(b.clienteId);
+      }
+    } catch (err) {
+      console.error('Error al procesar bolsa:', err);
+      showToast('No se pudo procesar la bolsa: ' + (err?.message || err), 'error');
     }
   }
 

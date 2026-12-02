@@ -1783,6 +1783,32 @@ class BabylucFirebaseBridge {
           // Ignorar si la versión/índice no coincide
         }
 
+        if (table === 'empresa') {
+          try {
+            const localEmp = await t.get(id);
+            if (localEmp) {
+              const mergeCounter = (localC: unknown, remoteC: unknown) => {
+                const l = (localC && typeof localC === 'object' ? localC : null) as Record<string, unknown> | null;
+                const r = (remoteC && typeof remoteC === 'object' ? remoteC : null) as Record<string, unknown> | null;
+                if (!l) return remoteC;
+                if (!r) return localC;
+                const lYear = Number(l['año'] || 0);
+                const rYear = Number(r['año'] || 0);
+                const lNum = Number(l['numero'] || 0);
+                const rNum = Number(r['numero'] || 0);
+                if (lYear === rYear && lNum > rNum) {
+                  return { año: lYear, numero: lNum };
+                }
+                return remoteC;
+              };
+              clean.ultimoNumeroPedido = mergeCounter(localEmp.ultimoNumeroPedido, clean.ultimoNumeroPedido);
+              clean.ultimoNumeroFactura = mergeCounter(localEmp.ultimoNumeroFactura, clean.ultimoNumeroFactura);
+            }
+          } catch {
+            // Ignorar si no existe registro previo
+          }
+        }
+
         await t.put(clean);
       }
     } finally {
