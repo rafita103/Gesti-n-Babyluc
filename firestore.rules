@@ -377,7 +377,7 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().id == existing().id
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'articuloId', 'varianteId', 'nombreArticulo', 'descripcionVariante', 'cantidad', 'precioUnitario', 'tipoIVA'
+            'pedidoId', 'articuloId', 'varianteId', 'nombreArticulo', 'descripcionVariante', 'cantidad', 'precioUnitario', 'tipoIVA'
           ]);
         allow delete: if isOwnerUser(userId) && isValidId(docId);
       }

@@ -60,6 +60,177 @@ window.calcPedidoTotales = function(p, lineas) {
   return { brutoLineas, descTipo, descVal, descuentoEur, envio, totalOriginal, totalDevuelto, totalNeto };
 };
 
+window.getLineasDePedido = async function(pedidoId) {
+  const numId = Number(pedidoId);
+  if (!Number.isFinite(numId)) return [];
+  const direct = await db.lineasPedido.where('pedidoId').equals(numId).toArray();
+  if (direct.length > 0) return direct;
+  const all = await db.lineasPedido.toArray();
+  return all.filter(l => Number(l.pedidoId) === numId);
+};
+
+let _repairLocalPromise = null;
+window.repairLocalOrphanedLineas = function() {
+  if (_repairLocalPromise) return _repairLocalPromise;
+  _repairLocalPromise = (async () => {
+    const [peds, lineas, movs] = await Promise.all([
+      db.pedidos.toArray(),
+      db.lineasPedido.toArray(),
+      db.movimientos_stock.toArray()
+    ]);
+    if (!peds.length || !lineas.length) return 0;
+
+    const pedById = new Map();
+    for (const p of peds) {
+      const pid = Number(p.id);
+      if (Number.isFinite(pid)) pedById.set(pid, p);
+    }
+
+    const linesCountByPed = new Map();
+    const orphanedByPedId = new Map();
+    const toFixType = [];
+
+    for (const l of lineas) {
+      const rawPid = l.pedidoId;
+      const numPid = Number(rawPid);
+      if (!Number.isFinite(numPid)) continue;
+      if (pedById.has(numPid)) {
+        linesCountByPed.set(numPid, (linesCountByPed.get(numPid) || 0) + 1);
+        if (typeof rawPid !== 'number') {
+          toFixType.push({ ...l, pedidoId: numPid });
+        }
+      } else {
+        if (!orphanedByPedId.has(numPid)) orphanedByPedId.set(numPid, []);
+        orphanedByPedId.get(numPid).push(l);
+      }
+    }
+
+    const repaired = [...toFixType];
+    if (orphanedByPedId.size > 0) {
+      const emptyPeds = peds.filter(p => (linesCountByPed.get(Number(p.id)) || 0) === 0);
+      if (emptyPeds.length > 0) {
+        const movsByRef = new Map();
+        for (const m of movs) {
+          const ref = String(m.referencia ?? '').trim();
+          if (!ref) continue;
+          const isOrderMov = Number(m.delta || 0) < 0 || ['venta', 'cancelacion', 'devolucion', 'edicion_pedido'].includes(String(m.tipo || ''));
+          if (!isOrderMov) continue;
+          if (!movsByRef.has(ref)) movsByRef.set(ref, []);
+          movsByRef.get(ref).push(m);
+        }
+
+        const matchedEmptyPedIds = new Set();
+        const matchedOrphanIds = new Set();
+
+        // 1. Coincidencia exacta por ID de línea en devoluciones
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const devLineaIds = new Set();
+          if (Array.isArray(p.devoluciones)) {
+            for (const d of p.devoluciones) {
+              for (const it of (d?.items || [])) {
+                const lid = Number(it?.lineaId);
+                if (Number.isFinite(lid)) devLineaIds.add(lid);
+              }
+            }
+          }
+          if (!devLineaIds.size) continue;
+          for (const [orphanPid, grp] of orphanedByPedId.entries()) {
+            if (matchedOrphanIds.has(orphanPid)) continue;
+            if (grp.some(l => devLineaIds.has(Number(l.id)))) {
+              matchedEmptyPedIds.add(pid);
+              matchedOrphanIds.add(orphanPid);
+              for (const l of grp) repaired.push({ ...l, pedidoId: pid });
+              break;
+            }
+          }
+        }
+
+        // 2. Coincidencia exacta por movimientos de stock con referencia === p.numero
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const refMovs = movsByRef.get(String(p.numero || '').trim()) || [];
+          if (!refMovs.length) continue;
+
+          let bestOrphan = null;
+          let bestScore = 0;
+          for (const [orphanPid, grp] of orphanedByPedId.entries()) {
+            if (matchedOrphanIds.has(orphanPid)) continue;
+            let score = 0;
+            for (const l of grp) {
+              const hit = refMovs.some(m =>
+                ((l.varianteId && Number(m.varianteId) === Number(l.varianteId)) ||
+                  (l.articuloId && Number(m.articuloId) === Number(l.articuloId)) ||
+                  String(m.nombreArticulo || '').trim().toLowerCase() === String(l.nombreArticulo || '').trim().toLowerCase()) &&
+                Math.abs(Number(m.delta || 0)) === Math.abs(Number(l.cantidad || 0))
+              );
+              if (hit) score += 2;
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              bestOrphan = orphanPid;
+            }
+          }
+          if (bestOrphan !== null && bestScore > 0) {
+            matchedEmptyPedIds.add(pid);
+            matchedOrphanIds.add(bestOrphan);
+            for (const l of (orphanedByPedId.get(bestOrphan) || [])) {
+              repaired.push({ ...l, pedidoId: pid });
+            }
+          }
+        }
+
+        // 3. Coincidencia por marca temporal de nextUniqueId() (Date.now() * 100) vs fecha del pedido
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const pTime = p.fecha ? new Date(String(p.fecha)).getTime() : NaN;
+          if (!Number.isFinite(pTime)) continue;
+
+          let bestOrphan = null;
+          let bestDelta = Infinity;
+          for (const orphanPid of orphanedByPedId.keys()) {
+            if (matchedOrphanIds.has(orphanPid) || orphanPid < 1e14) continue;
+            const orphanMs = Math.floor(orphanPid / 100);
+            const deltaMs = Math.abs(orphanMs - pTime);
+            if (deltaMs <= 15000 && deltaMs < bestDelta) {
+              bestDelta = deltaMs;
+              bestOrphan = orphanPid;
+            }
+          }
+          if (bestOrphan !== null) {
+            matchedEmptyPedIds.add(pid);
+            matchedOrphanIds.add(bestOrphan);
+            for (const l of (orphanedByPedId.get(bestOrphan) || [])) {
+              repaired.push({ ...l, pedidoId: pid });
+            }
+          }
+        }
+
+        // 4. Caso inequívoco 1 a 1 si queda exactamente un pedido vacío y un grupo huérfano
+        const remEmpty = emptyPeds.filter(p => !matchedEmptyPedIds.has(Number(p.id)));
+        const remOrphans = [...orphanedByPedId.keys()].filter(oid => !matchedOrphanIds.has(oid));
+        if (remEmpty.length === 1 && remOrphans.length === 1) {
+          const pid = Number(remEmpty[0].id);
+          for (const l of (orphanedByPedId.get(remOrphans[0]) || [])) {
+            repaired.push({ ...l, pedidoId: pid });
+          }
+        }
+      }
+    }
+
+    if (repaired.length) {
+      for (const line of repaired) {
+        await db.lineasPedido.put(line);
+      }
+    }
+    return repaired.length;
+  })().finally(() => { _repairLocalPromise = null; });
+  return _repairLocalPromise;
+};
+
 window.buildWhatsAppUrl = function(telefono, mensaje) {
   let digits = String(telefono || '').replace(/\D+/g, '');
   if (!digits) return '';
@@ -1746,6 +1917,7 @@ const InvoiceScannerModule = (() => {
   let pdfTextPages = [];
   let lastExtractionSource = 'gemini';
   let lastRawText = '';
+  let preciosConIva = false;
   let extracted = null;
   let cachedArts = [];
   let cachedCats = [];
@@ -2416,6 +2588,16 @@ const InvoiceScannerModule = (() => {
     document.getElementById('sc-fecha').value = extracted?.fecha || new Date().toISOString().slice(0, 10);
     const scEstadoEl = document.getElementById('sc-estado');
     if (scEstadoEl) scEstadoEl.value = 'pendiente_recibir';
+    preciosConIva = false;
+    const chkIva = document.getElementById('sc-precios-con-iva');
+    if (chkIva) chkIva.checked = false;
+    const barIva = document.getElementById('sc-iva-incluido-bar');
+    const hintIva = document.getElementById('sc-iva-incluido-hint');
+    if (barIva) barIva.className = 'flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-gray-50 border border-gray-200 px-3.5 py-2.5 rounded-xl text-xs';
+    if (hintIva) {
+      hintIva.className = 'text-[11px] text-gray-500';
+      hintIva.textContent = 'Actualmente: los precios introducidos son base sin IVA.';
+    }
     syncScanEstadoUi();
     if (!Array.isArray(extracted.articulos)) extracted.articulos = [];
 
@@ -2529,6 +2711,48 @@ const InvoiceScannerModule = (() => {
     return `<div data-sc-badge="${idx}" class="mt-1"><div class="text-[11px] text-emerald-700 font-medium">🔗 Sincroniza con: ${esc(match.nombre)}${existingAl}</div>${scannedLineNote}${deltaHtml}${controlsHtml}</div>`;
   }
 
+  function applyIvaIncludedToggle(enabled) {
+    preciosConIva = Boolean(enabled);
+    const chk = document.getElementById('sc-precios-con-iva');
+    if (chk) chk.checked = preciosConIva;
+    const bar = document.getElementById('sc-iva-incluido-bar');
+    const hint = document.getElementById('sc-iva-incluido-hint');
+    if (bar) {
+      bar.className = preciosConIva
+        ? 'flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-emerald-50/70 border border-emerald-200 px-3.5 py-2.5 rounded-xl text-xs'
+        : 'flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-gray-50 border border-gray-200 px-3.5 py-2.5 rounded-xl text-xs';
+    }
+    if (hint) {
+      hint.className = preciosConIva ? 'text-[11px] text-emerald-800 font-medium' : 'text-[11px] text-gray-500';
+      hint.textContent = preciosConIva
+        ? '✓ Precios ajustados automáticamente a base sin IVA.'
+        : 'Actualmente: los precios introducidos son base sin IVA.';
+    }
+    if (!extracted || !Array.isArray(extracted.articulos)) return;
+    const rule = getPvpRule();
+    for (const a of extracted.articulos) {
+      const ivaPct = Number(a.tipoIVA ?? 21);
+      const factor = 1 + (ivaPct > 0 ? ivaPct / 100 : 0);
+      if (preciosConIva) {
+        if (a._precioConIvaRaw === undefined) {
+          a._precioConIvaRaw = Number(a.precioUnitario || 0);
+        }
+        a.precioUnitario = factor > 0 ? round2(a._precioConIvaRaw / factor) : round2(a._precioConIvaRaw);
+      } else if (a._precioConIvaRaw !== undefined) {
+        a.precioUnitario = round2(a._precioConIvaRaw);
+        delete a._precioConIvaRaw;
+      }
+      if (!a._pvpEdited) {
+        const match = resolveMatchForLine(cachedArts, a);
+        if (!match) {
+          const sugg = Number(a.precioUnitario || 0) > 0 ? calcSuggestedPvp(a.precioUnitario, rule.mult, rule.round) : 0;
+          a._nuevoPVenta = sugg > 0 ? sugg.toFixed(2) : '';
+        }
+      }
+    }
+    renderScanLines();
+  }
+
   function updateScanTotalsAndBadge(idx) {
     let base = 0, ivaSum = 0, reSum = 0;
     extracted.articulos.forEach(a => {
@@ -2598,7 +2822,10 @@ const InvoiceScannerModule = (() => {
           </td>
           <td class="p-1.5 align-top">${renderVariantsCell(a, idx)}</td>
           <td class="p-1.5 align-top">${cantCell}</td>
-          <td class="p-1.5 align-top"><input type="number" step="0.01" data-sc-f="precioUnitario" data-sc-i="${idx}" value="${pu}" class="w-18 text-right px-1 py-1 border border-gray-200 rounded bg-white" /></td>
+          <td class="p-1.5 align-top">
+            <input type="number" step="0.01" data-sc-f="precioUnitario" data-sc-i="${idx}" value="${round2(pu)}" class="w-18 text-right px-1 py-1 border border-gray-200 rounded bg-white" />
+            ${preciosConIva && a._precioConIvaRaw !== undefined && Number(a._precioConIvaRaw) > 0 ? `<div data-sc-raw-price="${idx}" class="text-[10px] text-emerald-700 text-right mt-0.5 whitespace-nowrap">c/IVA: ${fmtEur(a._precioConIvaRaw)}</div>` : ''}
+          </td>
           <td class="p-1.5 align-top"><input type="number" data-sc-f="tipoIVA" data-sc-i="${idx}" value="${iva}" class="w-12 text-center px-1 py-1 border border-gray-200 rounded bg-white" /></td>
           <td class="p-1.5 align-top"><input type="number" step="0.1" data-sc-f="recargoeEquivalencia" data-sc-i="${idx}" value="${re}" class="w-12 text-center px-1 py-1 border border-gray-200 rounded bg-white" /></td>
           <td class="p-1.5 align-top text-center">
@@ -2632,7 +2859,7 @@ const InvoiceScannerModule = (() => {
       const matchedPreview = resolveMatchForLine(cachedArts, a);
       const {
         _updateCompra, _nuevoPVenta, _aliasInput, _linkedId, _linkMode, _skipStock, _scannedFull,
-        _customNameEdited, _customAliasEdited, _catName, _catEdited, _pvpEdited, variantes, ...rest
+        _customNameEdited, _customAliasEdited, _catName, _catEdited, _pvpEdited, _precioConIvaRaw, variantes, ...rest
       } = a;
       const fullFallback = String(_scannedFull || getScannedFullName(a) || '').trim();
       const defaultDesc = matchedPreview?.nombre || fullFallback || rest.referencia || '';
@@ -2719,6 +2946,7 @@ const InvoiceScannerModule = (() => {
       pdfTextPages = [];
       lastExtractionSource = 'gemini';
       lastRawText = '';
+      preciosConIva = false;
       extracted = null;
       document.getElementById('scan-preview-box').classList.add('hidden');
       document.getElementById('scan-preview-info')?.classList.add('hidden');
@@ -2843,6 +3071,9 @@ const InvoiceScannerModule = (() => {
     });
 
     document.getElementById('sc-estado')?.addEventListener('change', syncScanEstadoUi);
+    document.getElementById('sc-precios-con-iva')?.addEventListener('change', (e) => {
+      applyIvaIncludedToggle(e.target.checked);
+    });
     document.getElementById('scan-btn-next').addEventListener('click', () => {
       if (step === 1) { setStep(2); extractWithGemini(); }
       else if (step === 3) saveScannedInvoice(true);
@@ -2959,13 +3190,29 @@ const InvoiceScannerModule = (() => {
         if (f === 'descripcion') {
           a._customNameEdited = String(e.target.value || '').trim() !== '';
         }
-        if (f === 'precioUnitario' && !a._pvpEdited) {
-          const match = resolveMatchForLine(cachedArts, a);
-          if (!match) {
-            const rule = getPvpRule();
-            const sugg = calcSuggestedPvp(a.precioUnitario, rule.mult, rule.round);
-            a._nuevoPVenta = sugg > 0 ? sugg.toFixed(2) : '';
+        if (f === 'precioUnitario') {
+          if (preciosConIva) {
+            const ivaPct = Number(a.tipoIVA ?? 21);
+            const factor = 1 + (ivaPct > 0 ? ivaPct / 100 : 0);
+            a._precioConIvaRaw = round2(Number(a.precioUnitario || 0) * factor);
+            const rawHintEl = document.querySelector(`[data-sc-raw-price="${i}"]`);
+            if (rawHintEl) rawHintEl.textContent = `c/IVA: ${fmtEur(a._precioConIvaRaw)}`;
           }
+          if (!a._pvpEdited) {
+            const match = resolveMatchForLine(cachedArts, a);
+            if (!match) {
+              const rule = getPvpRule();
+              const sugg = calcSuggestedPvp(a.precioUnitario, rule.mult, rule.round);
+              a._nuevoPVenta = sugg > 0 ? sugg.toFixed(2) : '';
+            }
+          }
+        }
+        if (f === 'tipoIVA' && preciosConIva && a._precioConIvaRaw !== undefined) {
+          const ivaPct = Number(a.tipoIVA ?? 21);
+          const factor = 1 + (ivaPct > 0 ? ivaPct / 100 : 0);
+          a.precioUnitario = factor > 0 ? round2(a._precioConIvaRaw / factor) : round2(a._precioConIvaRaw);
+          const puEl = document.querySelector(`[data-sc-f="precioUnitario"][data-sc-i="${i}"]`);
+          if (puEl) puEl.value = String(a.precioUnitario);
         }
         if (f === 'cantidad') {
           const vars = ensureLineVariants(a);
@@ -3036,12 +3283,17 @@ const ClientesModule = (() => {
   async function renderList() {
     const [clis, peds, lineas] = await Promise.all([db.clientes.toArray(), db.pedidos.toArray(), db.lineasPedido.toArray()]);
     const lByP = new Map();
-    lineas.forEach(l => { if (!lByP.has(l.pedidoId)) lByP.set(l.pedidoId, []); lByP.get(l.pedidoId).push(l); });
+    lineas.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lByP.has(pid)) lByP.set(pid, []);
+      lByP.get(pid).push(l);
+    });
 
     const q = document.getElementById('clientes-search').value.trim().toLowerCase();
     let list = clis.map(c => {
-      const sus = peds.filter(p => p.clienteId === c.id);
-      const totalGastado = sus.filter(p => ESTADOS_FACT.has(p.estado)).reduce((acc, p) => acc + calcPedidoTotales(p, lByP.get(p.id) || []).totalNeto, 0);
+      const cid = Number(c.id);
+      const sus = peds.filter(p => Number(p.clienteId) === cid);
+      const totalGastado = sus.filter(p => ESTADOS_FACT.has(p.estado)).reduce((acc, p) => acc + calcPedidoTotales(p, lByP.get(Number(p.id)) || []).totalNeto, 0);
       const ult = sus.length ? sus.map(p => p.fecha).sort().reverse()[0] : '';
       return { ...c, totalGastado, numPedidos: sus.length, ultimoPedido: ult };
     }).filter(c => !q || (c.nombre || '').toLowerCase().includes(q) || (c.telefono || '').toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q));
@@ -3096,12 +3348,13 @@ const ClientesModule = (() => {
 
   async function openFicha(id) {
     currentCliId = Number(id);
-    const [c, peds, lineas] = await Promise.all([
+    const [c, allPeds, lineas] = await Promise.all([
       db.clientes.get(currentCliId),
-      db.pedidos.where('clienteId').equals(currentCliId).toArray(),
+      db.pedidos.toArray(),
       db.lineasPedido.toArray()
     ]);
     if (!c) return;
+    const peds = allPeds.filter(p => Number(p.clienteId) === currentCliId);
 
     document.getElementById('clientes-subview-lista').classList.add('hidden');
     document.getElementById('clientes-subview-ficha').classList.remove('hidden');
@@ -3118,10 +3371,14 @@ const ClientesModule = (() => {
     }
 
     const lByP = new Map();
-    lineas.forEach(l => { if (!lByP.has(l.pedidoId)) lByP.set(l.pedidoId, []); lByP.get(l.pedidoId).push(l); });
+    lineas.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lByP.has(pid)) lByP.set(pid, []);
+      lByP.get(pid).push(l);
+    });
 
     const enriched = peds.map(p => {
-      const ls = lByP.get(p.id) || [];
+      const ls = lByP.get(Number(p.id)) || [];
       const total = calcPedidoTotales(p, ls).totalNeto;
       return { ...p, total, ls, resumen: ls.map(l => `${l.cantidad}× ${l.nombreArticulo}`).join(', ') || '—' };
     }).sort((a, b) => new Date(b.fecha) - new Date(a.fecha));
@@ -4070,14 +4327,19 @@ const PedidosModule = (() => {
   }
 
   async function loadListado() {
+    try { await window.repairLocalOrphanedLineas(); } catch (e) { console.warn('repairLocalOrphanedLineas:', e); }
     const emp = await db.empresa.get(1);
     state.perPage = Number(emp?.pedidosPorPagina) || 10;
     const [peds, lineas] = await Promise.all([db.pedidos.toArray(), db.lineasPedido.toArray()]);
     const mapa = new Map();
-    lineas.forEach(l => { if (!mapa.has(l.pedidoId)) mapa.set(l.pedidoId, []); mapa.get(l.pedidoId).push(l); });
+    lineas.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!mapa.has(pid)) mapa.set(pid, []);
+      mapa.get(pid).push(l);
+    });
     state.lineasByPedido = mapa;
     state.pedidos = peds.map(p => {
-      const ls = mapa.get(p.id) || [];
+      const ls = mapa.get(Number(p.id)) || [];
       const tots = calcPedidoTotales(p, ls);
       return {
         ...p,
@@ -4550,7 +4812,7 @@ const PedidosModule = (() => {
     const p = await db.pedidos.get(state.currentPedidoId);
     if (!p) return showSubview('lista');
     const [lineas, emp] = await Promise.all([
-      db.lineasPedido.where('pedidoId').equals(p.id).toArray(),
+      window.getLineasDePedido(p.id),
       db.empresa.get(1)
     ]);
     const est = ESTADOS_META[p.estado] || ESTADOS_META.pendiente_pago;
@@ -4879,7 +5141,7 @@ const PedidosModule = (() => {
       const nowIso = new Date().toISOString();
       await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
         const p = await db.pedidos.get(id);
-        const ls = await db.lineasPedido.where('pedidoId').equals(id).toArray();
+        const ls = await window.getLineasDePedido(id);
         for (const l of ls) {
           if (l.varianteId) {
             const v = await db.variantes.get(l.varianteId);
@@ -4923,8 +5185,8 @@ const PedidosModule = (() => {
       const nowIso = new Date().toISOString();
       await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
         const p = await db.pedidos.get(id);
+        const ls = await window.getLineasDePedido(id);
         if (p && p.estado !== 'cancelado') {
-          const ls = await db.lineasPedido.where('pedidoId').equals(id).toArray();
           for (const l of ls) {
             if (l.varianteId) {
               const v = await db.variantes.get(l.varianteId);
@@ -4948,7 +5210,9 @@ const PedidosModule = (() => {
             }
           }
         }
-        await db.lineasPedido.where('pedidoId').equals(id).delete();
+        for (const l of ls) {
+          await db.lineasPedido.delete(l.id);
+        }
         await db.pedidos.delete(id);
       });
       showToast('Pedido eliminado', 'success');
@@ -5244,7 +5508,7 @@ const PedidosModule = (() => {
       document.getElementById('mdev-total').textContent = fmtEur(round2(sum));
     };
     document.getElementById('det-btn-devolucion-parcial')?.addEventListener('click', async () => {
-      const [p, ls] = await Promise.all([db.pedidos.get(state.currentPedidoId), db.lineasPedido.where('pedidoId').equals(state.currentPedidoId).toArray()]);
+      const [p, ls] = await Promise.all([db.pedidos.get(state.currentPedidoId), window.getLineasDePedido(state.currentPedidoId)]);
       if (!p) return;
       const devMap = new Map();
       (p.devoluciones || []).forEach(d => (d.items || []).forEach(it => devMap.set(it.lineaId, (devMap.get(it.lineaId) || 0) + Number(it.cantidad || 0))));
@@ -5385,7 +5649,7 @@ const PedidosModule = (() => {
       const nowIso = new Date().toISOString();
 
       await db.transaction('rw', [db.pedidos, db.lineasPedido, db.variantes, db.movimientos_stock], async () => {
-        const ls = await db.lineasPedido.where('pedidoId').equals(p.id).toArray();
+        const ls = await window.getLineasDePedido(p.id);
         if (state.detSyncStock && p.estado !== newEstado) {
           if (p.estado !== 'cancelado' && newEstado === 'cancelado') {
             for (const l of ls) {
@@ -5567,7 +5831,7 @@ const PedidosModule = (() => {
       if (Number.isNaN(val) || val <= 0) return showToast('Indica un importe o porcentaje de descuento válido', 'warning');
       let monto = round2(val);
       if (tipo === 'pct') {
-        const ls = await db.lineasPedido.where('pedidoId').equals(state.currentPedidoId).toArray();
+        const ls = await window.getLineasDePedido(state.currentPedidoId);
         const posSum = ls.reduce((acc, l) => {
           const s = Number(l.cantidad || 0) * Number(l.precioUnitario || 0);
           return s > 0 ? acc + s : acc;
@@ -6088,7 +6352,7 @@ const DocumentosModule = (() => {
   async function abrirAlbaran(pedidoId) {
     showGlobalSpinner('Generando imagen...');
     try {
-      const [p, ls, emp] = await Promise.all([db.pedidos.get(Number(pedidoId)), db.lineasPedido.where('pedidoId').equals(Number(pedidoId)).toArray(), db.empresa.get(1)]);
+      const [p, ls, emp] = await Promise.all([db.pedidos.get(Number(pedidoId)), window.getLineasDePedido(pedidoId), db.empresa.get(1)]);
       const cli = p.clienteId ? await db.clientes.get(p.clienteId) : null;
       const tots = calcPedidoTotales(p, ls);
       const logo = await loadImg(emp?.logo);
@@ -6197,12 +6461,16 @@ const DocumentosModule = (() => {
       const telCli = peds.find(x => x.telefonoCliente)?.telefonoCliente || cli?.telefono || '';
 
       const lByP = new Map();
-      allLineas.forEach(l => { if (!lByP.has(l.pedidoId)) lByP.set(l.pedidoId, []); lByP.get(l.pedidoId).push(l); });
+      allLineas.forEach(l => {
+        const pid = Number(l.pedidoId);
+        if (!lByP.has(pid)) lByP.set(pid, []);
+        lByP.get(pid).push(l);
+      });
 
       const mergedLines = [];
       let sumTotal = 0, sumPagado = 0, sumPendiente = 0;
       for (const p of peds) {
-        const ls = lByP.get(p.id) || [];
+        const ls = lByP.get(Number(p.id)) || [];
         const tots = calcPedidoTotales(p, ls);
         sumTotal = round2(sumTotal + tots.totalNeto);
         if (p.estado === 'pagado') sumPagado = round2(sumPagado + tots.totalNeto);
@@ -6449,7 +6717,7 @@ const DocumentosModule = (() => {
   async function abrirFactura(pedidoId) {
     showGlobalSpinner('Generando factura PDF...');
     try {
-      const [p, ls, emp] = await Promise.all([db.pedidos.get(Number(pedidoId)), db.lineasPedido.where('pedidoId').equals(Number(pedidoId)).toArray(), db.empresa.get(1)]);
+      const [p, ls, emp] = await Promise.all([db.pedidos.get(Number(pedidoId)), window.getLineasDePedido(pedidoId), db.empresa.get(1)]);
       if (!p?.numeroFactura) return showToast('El pedido no tiene factura asignada', 'warning');
       const [cli, logoImg] = await Promise.all([
         p.clienteId ? db.clientes.get(p.clienteId) : Promise.resolve(null),
@@ -6514,9 +6782,13 @@ const DocumentosModule = (() => {
       db.clientes.toArray(),
       db.empresa.get(1)
     ]);
-    const cliMap = new Map(clis.map(c => [c.id, c]));
+    const cliMap = new Map(clis.map(c => [Number(c.id), c]));
     const lByP = new Map();
-    lineas.forEach(l => { if (!lByP.has(l.pedidoId)) lByP.set(l.pedidoId, []); lByP.get(l.pedidoId).push(l); });
+    lineas.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lByP.has(pid)) lByP.set(pid, []);
+      lByP.get(pid).push(l);
+    });
 
     const inRange = (ymd) => (!desde || ymd >= desde) && (!hasta || ymd <= hasta);
     const docs = [];
@@ -6525,7 +6797,7 @@ const DocumentosModule = (() => {
       if (!p.numeroFactura || !ESTADOS_FACT.has(p.estado)) continue;
       const ymd = String(p.fechaPago || p.fecha || '').slice(0, 10);
       if (inRange(ymd)) {
-        const ls = lByP.get(p.id) || [];
+        const ls = lByP.get(Number(p.id)) || [];
         const tots = calcPedidoTotales(p, ls);
         const st = tots.totalOriginal, sb = round2(st / 1.21), sc = round2(st - sb);
         docs.push({
@@ -6534,7 +6806,7 @@ const DocumentosModule = (() => {
           docNum: p.numeroFactura,
           p,
           ls,
-          cli: p.clienteId ? (cliMap.get(p.clienteId) || null) : null,
+          cli: p.clienteId ? (cliMap.get(Number(p.clienteId)) || null) : null,
           sb, sc, st
         });
       }
@@ -6806,7 +7078,11 @@ const BalancesModule = (() => {
     try {
       const [peds, lineas, facs] = await Promise.all([db.pedidos.toArray(), db.lineasPedido.toArray(), db.facturas_compra.toArray()]);
       const lByP = new Map();
-      lineas.forEach(l => { if (!lByP.has(l.pedidoId)) lByP.set(l.pedidoId, []); lByP.get(l.pedidoId).push(l); });
+      lineas.forEach(l => {
+        const pid = Number(l.pedidoId);
+        if (!lByP.has(pid)) lByP.set(pid, []);
+        lByP.get(pid).push(l);
+      });
 
       const sMs = state.startDate.getTime(), eMs = state.endDate.getTime();
       const ps = new Date(state.startDate); ps.setFullYear(ps.getFullYear() - 1);
@@ -6814,7 +7090,7 @@ const BalancesModule = (() => {
       const curPeds = [], prevPeds = [];
       for (const p of peds) {
         const d = parseD(p.fecha); if (!d) continue;
-        const ls = lByP.get(p.id) || [];
+        const ls = lByP.get(Number(p.id)) || [];
         const en = { ...p, _d: d, _tot: calcPedidoTotales(p, ls).totalNeto, _ls: ls };
         if (d.getTime() >= sMs && d.getTime() <= eMs) curPeds.push(en);
         else if (d.getTime() >= ps.getTime() && d.getTime() <= pe.getTime()) prevPeds.push(en);
@@ -6976,12 +7252,16 @@ const ImpuestosModule = (() => {
     const lim = maxD && maxD < end ? maxD : end;
     const [peds, lineas, facs] = await Promise.all([db.pedidos.toArray(), db.lineasPedido.toArray(), db.facturas_compra.toArray()]);
     const lsByPed = new Map();
-    lineas.forEach(l => { if (!lsByPed.has(l.pedidoId)) lsByPed.set(l.pedidoId, []); lsByPed.get(l.pedidoId).push(l); });
+    lineas.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lsByPed.has(pid)) lsByPed.set(pid, []);
+      lsByPed.get(pid).push(l);
+    });
     const g = { 21: { b: 0, c: 0 }, 10: { b: 0, c: 0 }, 4: { b: 0, c: 0 } };
     peds.forEach(p => {
       if (!ESTADOS_FACT.has(p.estado)) return;
       const d = parseD(p.fechaPago); if (!d || d < start || d > lim) return;
-      const tot = calcPedidoTotales(p, lsByPed.get(p.id) || []).totalNeto;
+      const tot = calcPedidoTotales(p, lsByPed.get(Number(p.id)) || []).totalNeto;
       const base = tot / 1.21;
       g[21].b += base; g[21].c += (tot - base);
     });
@@ -7328,15 +7608,26 @@ function bindCsvExports() {
   });
   document.getElementById('btn-export-pedidos').addEventListener('click', async () => {
     const [peds, ls] = await Promise.all([db.pedidos.toArray(), db.lineasPedido.toArray()]);
-    const lm = new Map(); ls.forEach(l => { if (!lm.has(l.pedidoId)) lm.set(l.pedidoId, []); lm.get(l.pedidoId).push(l); });
-    generateCSV(['Número', 'Cliente', 'Fecha', 'Total', 'Estado', 'Pago'], peds.map(p => [p.numero, p.nombreCliente, (p.fecha || '').slice(0, 10), calcPedidoTotales(p, lm.get(p.id) || []).totalNeto.toFixed(2), p.estado, p.metodoPago || '']), 'babyluc_pedidos');
+    const lm = new Map();
+    ls.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lm.has(pid)) lm.set(pid, []);
+      lm.get(pid).push(l);
+    });
+    generateCSV(['Número', 'Cliente', 'Fecha', 'Total', 'Estado', 'Pago'], peds.map(p => [p.numero, p.nombreCliente, (p.fecha || '').slice(0, 10), calcPedidoTotales(p, lm.get(Number(p.id)) || []).totalNeto.toFixed(2), p.estado, p.metodoPago || '']), 'babyluc_pedidos');
   });
   document.getElementById('btn-export-clientes').addEventListener('click', async () => {
     const [clis, peds, ls] = await Promise.all([db.clientes.toArray(), db.pedidos.toArray(), db.lineasPedido.toArray()]);
-    const lm = new Map(); ls.forEach(l => { if (!lm.has(l.pedidoId)) lm.set(l.pedidoId, []); lm.get(l.pedidoId).push(l); });
+    const lm = new Map();
+    ls.forEach(l => {
+      const pid = Number(l.pedidoId);
+      if (!lm.has(pid)) lm.set(pid, []);
+      lm.get(pid).push(l);
+    });
     generateCSV(['Nombre', 'Teléfono', 'Email', 'Dirección', 'Total gastado', 'Pedidos'], clis.map(c => {
-      const sp = peds.filter(p => p.clienteId === c.id);
-      const g = sp.filter(p => ['pagado', 'enviado', 'completado'].includes(p.estado)).reduce((a, p) => a + calcPedidoTotales(p, lm.get(p.id) || []).totalNeto, 0);
+      const cid = Number(c.id);
+      const sp = peds.filter(p => Number(p.clienteId) === cid);
+      const g = sp.filter(p => ['pagado', 'enviado', 'completado'].includes(p.estado)).reduce((a, p) => a + calcPedidoTotales(p, lm.get(Number(p.id)) || []).totalNeto, 0);
       return [c.nombre, c.telefono, c.email, c.direccion, g.toFixed(2), sp.length];
     }), 'babyluc_clientes');
   });
@@ -7369,6 +7660,7 @@ const CloudSyncModule = (() => {
   }
 
   async function refreshVisibleViews() {
+    try { await window.repairLocalOrphanedLineas(); } catch (e) { console.warn('repairLocalOrphanedLineas:', e); }
     await VariantComboModule.refreshCatalog();
     const isVisible = (id) => {
       const el = document.getElementById(id);

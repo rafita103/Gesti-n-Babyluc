@@ -457,19 +457,50 @@ class BabylucFirebaseBridge {
   private currentUser: User | null = null;
   private authInitialized = false;
   private hooksAttached = false;
-  private isApplyingRemote = false;
+  private applyingRemoteDepth = 0;
 
   private pendingOps = new Map<string, { table: CollectionName; id: number; op: 'upsert' | 'delete' }>();
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private flushChain: Promise<void> = Promise.resolve();
+  private syncChain: Promise<void> = Promise.resolve();
+  private authGeneration = 0;
+  private startedGeneration = -1;
   private remoteIdsByTable = new Map<CollectionName, Set<number>>();
+  private remoteDocsCache = new Map<CollectionName, Record<string, unknown>[]>();
+  private remappedPedidoIds = new Map<number, number>();
+  private remappedVarianteIds = new Map<number, number>();
   private pendingLocalCount = 0;
   private syncing = false;
   private lastError: string | null = null;
   private authListeners: Array<(status: SyncStatus) => void> = [];
 
+  private get isApplyingRemote(): boolean {
+    return this.applyingRemoteDepth > 0;
+  }
+
+  private beginRemoteApply() {
+    this.applyingRemoteDepth++;
+  }
+
+  private endRemoteApply() {
+    this.applyingRemoteDepth = Math.max(0, this.applyingRemoteDepth - 1);
+  }
+
+  private enqueueSyncSession(user: User, gen: number): Promise<void> {
+    this.syncChain = this.syncChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (gen !== this.authGeneration || this.currentUser?.uid !== user.uid || !this.dexieDb) return;
+        if (this.startedGeneration === gen) return;
+        this.startedGeneration = gen;
+        await this.startSyncSession(user, gen);
+      });
+    return this.syncChain;
+  }
+
   constructor() {
     onAuthStateChanged(auth, async (user) => {
+      const gen = ++this.authGeneration;
       this.currentUser = user;
       this.authInitialized = true;
       this.stopListeners();
@@ -478,7 +509,7 @@ class BabylucFirebaseBridge {
       this.emitStatus();
 
       if (user && this.dexieDb) {
-        await this.startSyncSession(user);
+        await this.enqueueSyncSession(user, gen);
       }
       this.emitStatus();
     });
@@ -580,7 +611,7 @@ class BabylucFirebaseBridge {
     }
 
     if (this.currentUser) {
-      await this.startSyncSession(this.currentUser);
+      await this.enqueueSyncSession(this.currentUser, this.authGeneration);
     }
     this.emitStatus();
   }
@@ -690,8 +721,28 @@ class BabylucFirebaseBridge {
       }
       try {
         await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `users/${uid}/batch`);
+      } catch {
+        // Fallback por documento para que un fallo aislado no bloquee pedidos ni lineasPedido
+        let firstErr: unknown = null;
+        let firstPath = `users/${uid}/batch`;
+        let firstOp: OperationType = OperationType.WRITE;
+        for (const entry of slice) {
+          const docPath = `users/${uid}/${entry.table}/${entry.id}`;
+          const ref = doc(dbFs, 'users', uid, entry.table, String(entry.id));
+          try {
+            if (entry.op === 'delete') await deleteDoc(ref);
+            else if (entry.data) await setDoc(ref, entry.data);
+          } catch (singleErr) {
+            if (!firstErr) {
+              firstErr = singleErr;
+              firstPath = docPath;
+              firstOp = entry.op === 'delete' ? OperationType.DELETE : OperationType.WRITE;
+            }
+          }
+        }
+        if (firstErr) {
+          handleFirestoreError(firstErr, firstOp, firstPath);
+        }
       }
     }
   }
@@ -702,9 +753,12 @@ class BabylucFirebaseBridge {
     }
     this.unsubscribers = [];
     this.remoteIdsByTable.clear();
+    this.remoteDocsCache.clear();
+    this.remappedPedidoIds.clear();
+    this.remappedVarianteIds.clear();
   }
 
-  private async startSyncSession(user: User): Promise<void> {
+  private async startSyncSession(user: User, gen: number): Promise<void> {
     if (!this.dexieDb) return;
     this.stopListeners();
     this.syncing = true;
@@ -714,22 +768,26 @@ class BabylucFirebaseBridge {
     const uid = user.uid;
 
     try {
-      // 1. Comprobar estado actual en Firestore vs local
+      // 1. Comprobar estado actual en Firestore vs local y cachear snapshot inicial
       let cloudBusinessCount = 0;
       let cloudEmpresaExists = false;
 
       for (const table of COLLECTIONS) {
+        if (gen !== this.authGeneration) return;
         const colPath = `users/${uid}/${table}`;
         const q = query(collection(dbFs, 'users', uid, table), where('ownerId', '==', uid));
         try {
           const snap = await getDocs(q);
           const idSet = new Set<number>();
+          const docs: Record<string, unknown>[] = [];
           snap.forEach((d) => {
             const raw = d.data() as Record<string, unknown>;
             const numId = Number(raw.id ?? d.id);
             if (Number.isFinite(numId)) idSet.add(numId);
+            docs.push(raw);
           });
           this.remoteIdsByTable.set(table, idSet);
+          this.remoteDocsCache.set(table, docs);
           if (table === 'empresa') {
             cloudEmpresaExists = snap.size > 0;
           } else {
@@ -739,6 +797,8 @@ class BabylucFirebaseBridge {
           handleFirestoreError(error, OperationType.LIST, colPath);
         }
       }
+
+      if (gen !== this.authGeneration) return;
 
       // Contar datos locales
       let localBusinessCount = 0;
@@ -777,17 +837,19 @@ class BabylucFirebaseBridge {
         try { localStorage.setItem('babyluc_cloud_uid', uid); } catch { /* noop */ }
       } else {
         // Si es la primera vez que este dispositivo conecta con la nube pero ya tenía datos locales previos,
-        // movemos los datos locales que colisionen a IDs libres antes de bajar la nube para no perder nada.
+        // movemos únicamente los datos locales distintos que colisionen por ID, sin duplicar pedidos ya existentes.
         let prevSyncedUid: string | null = null;
         try { prevSyncedUid = localStorage.getItem('babyluc_cloud_uid'); } catch { /* noop */ }
         if (prevSyncedUid !== uid && localBusinessCount > 0) {
           await this.remapLocalBeforeMerge();
           await this.mergeLocalIntoCloud();
         }
-        // Nube ya tiene datos: descargar snapshot inicial y detectar si hay registros locales sin subir
+        // Nube ya tiene datos: aplicar snapshot inicial resolviendo duplicados/huérfanos sin perder líneas
         await this.pullInitialAndCountPendingLocal(uid);
         try { localStorage.setItem('babyluc_cloud_uid', uid); } catch { /* noop */ }
       }
+
+      if (gen !== this.authGeneration) return;
 
       // 3. Activar listeners en tiempo real para todas las colecciones
       this.attachRealtimeListeners(uid);
@@ -797,6 +859,15 @@ class BabylucFirebaseBridge {
       this.syncing = false;
       this.emitStatus();
     }
+  }
+
+  private countLinesByPedido(docs: Record<string, unknown>[]): Map<number, number> {
+    const counts = new Map<number, number>();
+    for (const d of docs) {
+      const pid = Number(d.pedidoId);
+      if (Number.isFinite(pid)) counts.set(pid, (counts.get(pid) || 0) + 1);
+    }
+    return counts;
   }
 
   private async pullInitialAndCountPendingLocal(uid: string): Promise<void> {
@@ -813,26 +884,307 @@ class BabylucFirebaseBridge {
     }
     this.pendingLocalCount = pending;
 
-    // Aplicar datos iniciales de Firestore en Dexie
-    const changed: CollectionName[] = [];
-    for (const table of COLLECTIONS) {
+    const getRemoteDocs = async (table: CollectionName): Promise<Record<string, unknown>[]> => {
+      const cached = this.remoteDocsCache.get(table);
+      if (cached) return cached;
       const colPath = `users/${uid}/${table}`;
       const q = query(collection(dbFs, 'users', uid, table), where('ownerId', '==', uid));
       try {
         const snap = await getDocs(q);
-        if (!snap.empty) {
-          const docs = snap.docs.map((d) => d.data() as Record<string, unknown>);
-          await this.applyRemoteUpserts(table, docs);
-          changed.push(table);
-        }
+        const docs = snap.docs.map((d) => d.data() as Record<string, unknown>);
+        this.remoteDocsCache.set(table, docs);
+        return docs;
       } catch (error) {
         handleFirestoreError(error, OperationType.LIST, colPath);
       }
+    };
+
+    const remotePedidos = await getRemoteDocs('pedidos');
+    const remoteLineas = await getRemoteDocs('lineasPedido');
+    const lineCounts = this.countLinesByPedido(remoteLineas);
+
+    // Si en Firestore existieran pedidos duplicados con el mismo número, elegir el canónico que tenga artículos
+    const pedidosByNum = new Map<string, Record<string, unknown>[]>();
+    for (const p of remotePedidos) {
+      const numKey = String(p.numero ?? '').trim() || `__id_${p.id}`;
+      const arr = pedidosByNum.get(numKey) || [];
+      arr.push(p);
+      pedidosByNum.set(numKey, arr);
     }
+
+    const canonicalPedidos: Record<string, unknown>[] = [];
+    const suppressedDuplicatePedIdsWithCanonicalLines = new Set<number>();
+    for (const group of pedidosByNum.values()) {
+      if (group.length === 1) {
+        canonicalPedidos.push(group[0]);
+        continue;
+      }
+      const sorted = [...group].sort((a, b) => {
+        const ca = lineCounts.get(Number(a.id)) || 0;
+        const cb = lineCounts.get(Number(b.id)) || 0;
+        if (cb !== ca) return cb - ca;
+        const fa = a.numeroFactura ? 1 : 0;
+        const fb = b.numeroFactura ? 1 : 0;
+        if (fb !== fa) return fb - fa;
+        const ha = Array.isArray(a.historialEstados) ? a.historialEstados.length : 0;
+        const hb = Array.isArray(b.historialEstados) ? b.historialEstados.length : 0;
+        if (hb !== ha) return hb - ha;
+        return Number(b.id) - Number(a.id);
+      });
+      const canonical = sorted[0];
+      const canonicalId = Number(canonical.id);
+      const canonicalHasLines = (lineCounts.get(canonicalId) || 0) > 0;
+      canonicalPedidos.push(canonical);
+      for (let i = 1; i < sorted.length; i++) {
+        const dupId = Number(sorted[i].id);
+        if (Number.isFinite(dupId) && dupId !== canonicalId) {
+          this.remappedPedidoIds.set(dupId, canonicalId);
+          if (canonicalHasLines) {
+            suppressedDuplicatePedIdsWithCanonicalLines.add(dupId);
+          }
+        }
+      }
+    }
+
+    const filteredLineas = remoteLineas.filter((l) => {
+      const pid = Number(l.pedidoId);
+      return !suppressedDuplicatePedIdsWithCanonicalLines.has(pid);
+    });
+
+    // Aplicar datos iniciales de Firestore en Dexie
+    const changed: CollectionName[] = [];
+    for (const table of COLLECTIONS) {
+      const docs =
+        table === 'pedidos'
+          ? canonicalPedidos
+          : table === 'lineasPedido'
+            ? filteredLineas
+            : await getRemoteDocs(table);
+      if (docs.length > 0) {
+        await this.applyRemoteUpserts(table, docs);
+        changed.push(table);
+      }
+    }
+
+    // Reparar automáticamente cualquier línea de pedido huérfana existente en Dexie/Firestore
+    const repairedCount = await this.repairOrphanedOrderLines(uid);
+    if (repairedCount > 0 && !changed.includes('lineasPedido')) {
+      changed.push('lineasPedido');
+    }
+
+    // Recalcular pendientes reales tras fusionar/reparar
+    let realPending = 0;
+    for (const table of BUSINESS_COLLECTIONS) {
+      const remoteIds = this.remoteIdsByTable.get(table) || new Set<number>();
+      const localRows = await this.dexieDb.table(table).toArray();
+      for (const r of localRows) {
+        if (!remoteIds.has(Number(r.id))) realPending++;
+      }
+    }
+    this.pendingLocalCount = realPending;
 
     if (changed.length && this.onRemoteChangeCb) {
       this.onRemoteChangeCb(changed);
     }
+  }
+
+  private async repairOrphanedOrderLines(uid: string): Promise<number> {
+    if (!this.dexieDb) return 0;
+    const peds = await this.dexieDb.table('pedidos').toArray();
+    const lineas = await this.dexieDb.table('lineasPedido').toArray();
+    if (!peds.length || !lineas.length) return 0;
+
+    const pedById = new Map<number, Record<string, unknown>>();
+    for (const p of peds) {
+      const pid = Number(p.id);
+      if (Number.isFinite(pid)) pedById.set(pid, p);
+    }
+
+    const linesCountByPed = new Map<number, number>();
+    const orphanedByPedId = new Map<number, Record<string, unknown>[]>();
+    const toFixType: Record<string, unknown>[] = [];
+
+    for (const l of lineas) {
+      const rawPid = l.pedidoId;
+      const numPid = Number(rawPid);
+      if (!Number.isFinite(numPid)) continue;
+      if (pedById.has(numPid)) {
+        linesCountByPed.set(numPid, (linesCountByPed.get(numPid) || 0) + 1);
+        if (typeof rawPid !== 'number') {
+          toFixType.push({ ...l, pedidoId: numPid });
+        }
+      } else {
+        const mapped = this.remappedPedidoIds.get(numPid);
+        if (mapped && pedById.has(mapped)) {
+          linesCountByPed.set(mapped, (linesCountByPed.get(mapped) || 0) + 1);
+          toFixType.push({ ...l, pedidoId: mapped });
+        } else {
+          const arr = orphanedByPedId.get(numPid) || [];
+          arr.push(l);
+          orphanedByPedId.set(numPid, arr);
+        }
+      }
+    }
+
+    const repairedLines: Record<string, unknown>[] = [...toFixType];
+
+    if (orphanedByPedId.size > 0) {
+      const emptyPeds = peds.filter((p) => (linesCountByPed.get(Number(p.id)) || 0) === 0);
+      if (emptyPeds.length > 0) {
+        const movs = await this.dexieDb.table('movimientos_stock').toArray();
+        const movsByRef = new Map<string, Record<string, unknown>[]>();
+        for (const m of movs) {
+          const ref = String(m.referencia ?? '').trim();
+          if (!ref || Number(m.delta || 0) >= 0) continue;
+          const arr = movsByRef.get(ref) || [];
+          arr.push(m);
+          movsByRef.set(ref, arr);
+        }
+
+        const matchedEmptyPedIds = new Set<number>();
+        const matchedOrphanIds = new Set<number>();
+
+        // 1. Emparejamiento exacto por ID de línea en devoluciones
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const devLineaIds = new Set<number>();
+          if (Array.isArray(p.devoluciones)) {
+            for (const d of p.devoluciones as Array<{ items?: Array<{ lineaId?: unknown }> }>) {
+              for (const it of d?.items || []) {
+                const lid = Number(it?.lineaId);
+                if (Number.isFinite(lid)) devLineaIds.add(lid);
+              }
+            }
+          }
+          if (!devLineaIds.size) continue;
+          for (const [orphanPid, grp] of orphanedByPedId.entries()) {
+            if (matchedOrphanIds.has(orphanPid)) continue;
+            if (grp.some((l) => devLineaIds.has(Number(l.id)))) {
+              matchedEmptyPedIds.add(pid);
+              matchedOrphanIds.add(orphanPid);
+              for (const l of grp) repairedLines.push({ ...l, pedidoId: pid });
+              break;
+            }
+          }
+        }
+
+        // 2. Emparejamiento exacto por movimientos de stock (referencia === pedido.numero)
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const refMovs = movsByRef.get(String(p.numero || '').trim()) || [];
+          if (!refMovs.length) continue;
+
+          let bestOrphan: number | null = null;
+          let bestScore = 0;
+          for (const [orphanPid, grp] of orphanedByPedId.entries()) {
+            if (matchedOrphanIds.has(orphanPid)) continue;
+            let score = 0;
+            for (const l of grp) {
+              const hit = refMovs.some(
+                (m) =>
+                  ((l.varianteId && Number(m.varianteId) === Number(l.varianteId)) ||
+                    (l.articuloId && Number(m.articuloId) === Number(l.articuloId)) ||
+                    String(m.nombreArticulo || '').trim().toLowerCase() === String(l.nombreArticulo || '').trim().toLowerCase()) &&
+                  Math.abs(Number(m.delta || 0)) === Math.abs(Number(l.cantidad || 0))
+              );
+              if (hit) score += 2;
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              bestOrphan = orphanPid;
+            }
+          }
+          if (bestOrphan !== null && bestScore > 0) {
+            matchedEmptyPedIds.add(pid);
+            matchedOrphanIds.add(bestOrphan);
+            for (const l of orphanedByPedId.get(bestOrphan) || []) {
+              repairedLines.push({ ...l, pedidoId: pid });
+            }
+          }
+        }
+
+        // 3. Emparejamiento por marca temporal de nextUniqueId() (Date.now() * 100) vs fecha del pedido
+        for (const p of emptyPeds) {
+          const pid = Number(p.id);
+          if (matchedEmptyPedIds.has(pid)) continue;
+          const pTime = p.fecha ? new Date(String(p.fecha)).getTime() : NaN;
+          if (!Number.isFinite(pTime)) continue;
+
+          let bestOrphan: number | null = null;
+          let bestDelta = Infinity;
+          for (const [orphanPid] of orphanedByPedId.entries()) {
+            if (matchedOrphanIds.has(orphanPid) || orphanPid < 1e14) continue;
+            const orphanMs = Math.floor(orphanPid / 100);
+            const deltaMs = Math.abs(orphanMs - pTime);
+            if (deltaMs <= 15000 && deltaMs < bestDelta) {
+              bestDelta = deltaMs;
+              bestOrphan = orphanPid;
+            }
+          }
+          if (bestOrphan !== null) {
+            matchedEmptyPedIds.add(pid);
+            matchedOrphanIds.add(bestOrphan);
+            for (const l of orphanedByPedId.get(bestOrphan) || []) {
+              repairedLines.push({ ...l, pedidoId: pid });
+            }
+          }
+        }
+
+        // 4. Caso inequívoco 1 a 1 si queda exactamente un pedido vacío y un grupo huérfano
+        const remEmpty = emptyPeds.filter((p) => !matchedEmptyPedIds.has(Number(p.id)));
+        const remOrphans = [...orphanedByPedId.keys()].filter((oid) => !matchedOrphanIds.has(oid));
+        if (remEmpty.length === 1 && remOrphans.length === 1) {
+          const pid = Number(remEmpty[0].id);
+          for (const l of orphanedByPedId.get(remOrphans[0]) || []) {
+            repairedLines.push({ ...l, pedidoId: pid });
+          }
+        }
+      }
+    }
+
+    if (!repairedLines.length) return 0;
+
+    const t = this.dexieDb.table('lineasPedido');
+    this.beginRemoteApply();
+    try {
+      for (const line of repairedLines) {
+        await t.put(line);
+      }
+    } finally {
+      this.endRemoteApply();
+    }
+
+    // Sincronizar las líneas reparadas a Firestore si pertenecen a la sesión actual
+    const remoteLineasIds = this.remoteIdsByTable.get('lineasPedido') || new Set<number>();
+    const toPush = repairedLines.filter((l) => remoteLineasIds.has(Number(l.id)));
+    if (toPush.length) {
+      const CHUNK = 400;
+      for (let i = 0; i < toPush.length; i += CHUNK) {
+        const slice = toPush.slice(i, i + CHUNK);
+        const batch = writeBatch(dbFs);
+        for (const l of slice) {
+          const lid = Number(l.id);
+          batch.set(doc(dbFs, 'users', uid, 'lineasPedido', String(lid)), sanitizeForFirestore('lineasPedido', l, uid));
+        }
+        try {
+          await batch.commit();
+        } catch {
+          // Si alguna regla impide el batch completo, reintentar individualmente sin abortar la carga
+          for (const l of slice) {
+            const lid = Number(l.id);
+            try {
+              await setDoc(doc(dbFs, 'users', uid, 'lineasPedido', String(lid)), sanitizeForFirestore('lineasPedido', l, uid));
+            } catch {
+              /* noop */
+            }
+          }
+        }
+      }
+    }
+
+    return repairedLines.length;
   }
 
   private async pushAllLocalDirectly(uid: string): Promise<void> {
@@ -870,20 +1222,89 @@ class BabylucFirebaseBridge {
 
   private async remapLocalBeforeMerge(): Promise<void> {
     if (!this.dexieDb) return;
-    this.isApplyingRemote = true;
+    this.beginRemoteApply();
     try {
+      const remoteDocsById = new Map<CollectionName, Map<number, Record<string, unknown>>>();
+      for (const col of COLLECTIONS) {
+        const m = new Map<number, Record<string, unknown>>();
+        for (const d of this.remoteDocsCache.get(col) || []) {
+          const rid = Number(d.id);
+          if (Number.isFinite(rid)) m.set(rid, d);
+        }
+        remoteDocsById.set(col, m);
+      }
+
+      const remotePedByNumero = new Map<string, number>();
+      for (const d of this.remoteDocsCache.get('pedidos') || []) {
+        const num = String(d.numero ?? '').trim();
+        const rid = Number(d.id);
+        if (num && Number.isFinite(rid) && !remotePedByNumero.has(num)) {
+          remotePedByNumero.set(num, rid);
+        }
+      }
+
+      const isSameNaturalRecord = (table: CollectionName, localRow: Record<string, unknown>, remoteRow: Record<string, unknown>): boolean => {
+        if (table === 'pedidos') {
+          return String(localRow.numero ?? '').trim() !== '' && String(localRow.numero ?? '').trim() === String(remoteRow.numero ?? '').trim();
+        }
+        if (table === 'categorias' || table === 'articulos' || table === 'proveedores') {
+          return String(localRow.nombre ?? '').trim().toLowerCase() === String(remoteRow.nombre ?? '').trim().toLowerCase();
+        }
+        if (table === 'variantes') {
+          return (
+            Number(localRow.articuloId) === Number(remoteRow.articuloId) &&
+            String(localRow.talla ?? '') === String(remoteRow.talla ?? '') &&
+            String(localRow.color ?? '') === String(remoteRow.color ?? '')
+          );
+        }
+        if (table === 'registros_iva') {
+          return Number(localRow['año']) === Number(remoteRow['año']) && Number(localRow.trimestre) === Number(remoteRow.trimestre);
+        }
+        if (table === 'lineasPedido') {
+          return (
+            Number(localRow.pedidoId) === Number(remoteRow.pedidoId) &&
+            String(localRow.nombreArticulo ?? '') === String(remoteRow.nombreArticulo ?? '')
+          );
+        }
+        if (table === 'facturas_compra') {
+          return String(localRow.numeroFactura ?? '').trim() === String(remoteRow.numeroFactura ?? '').trim();
+        }
+        if (table === 'clientes') {
+          return String(localRow.nombre ?? '').trim() === String(remoteRow.nombre ?? '').trim() &&
+            String(localRow.telefono ?? '').trim() === String(remoteRow.telefono ?? '').trim();
+        }
+        return false;
+      };
+
       const remapTable = async (
         table: CollectionName,
         fkUpdater?: (row: Record<string, unknown>) => Record<string, unknown>
       ): Promise<Map<number, number>> => {
         const t = this.dexieDb!.table(table);
         const remote = this.remoteIdsByTable.get(table) || new Set<number>();
+        const rDocs = remoteDocsById.get(table) || new Map<number, Record<string, unknown>>();
         const rows = await t.toArray();
         const map = new Map<number, number>();
         for (const r of rows) {
           const oid = Number(r.id);
           const updated = fkUpdater ? fkUpdater({ ...r }) : { ...r };
-          if (remote.has(oid)) {
+
+          // Si es un pedido cuyo número ya existe en la nube bajo otro ID, re-mapear sus líneas al ID remoto en lugar de duplicar
+          if (table === 'pedidos') {
+            const num = String(updated.numero ?? '').trim();
+            const existingRemotePedId = num ? remotePedByNumero.get(num) : undefined;
+            if (existingRemotePedId !== undefined && existingRemotePedId !== oid) {
+              map.set(oid, existingRemotePedId);
+              this.remappedPedidoIds.set(oid, existingRemotePedId);
+              await t.delete(oid);
+              updated.id = existingRemotePedId;
+              await t.put(updated);
+              continue;
+            }
+          }
+
+          const remoteMatch = rDocs.get(oid);
+          if (remote.has(oid) && (!remoteMatch || !isSameNaturalRecord(table, updated, remoteMatch))) {
             const nid = nextUniqueId();
             map.set(oid, nid);
             await t.delete(oid);
@@ -930,7 +1351,7 @@ class BabylucFirebaseBridge {
         return r;
       });
     } finally {
-      this.isApplyingRemote = false;
+      this.endRemoteApply();
     }
   }
 
@@ -947,18 +1368,35 @@ class BabylucFirebaseBridge {
     this.emitStatus();
 
     try {
-      // Refrescar conjunto de IDs remotos actuales
+      // Refrescar conjunto de IDs y pedidos remotos actuales
+      const remotePedByNumero = new Map<string, number>();
+      const remoteLineasCountByPed = new Map<number, number>();
       for (const table of COLLECTIONS) {
         const colPath = `users/${uid}/${table}`;
         const q = query(collection(dbFs, 'users', uid, table), where('ownerId', '==', uid));
         try {
           const snap = await getDocs(q);
           const idSet = new Set<number>();
+          const docs: Record<string, unknown>[] = [];
           snap.forEach((d) => {
-            const numId = Number((d.data() as Record<string, unknown>).id ?? d.id);
+            const raw = d.data() as Record<string, unknown>;
+            const numId = Number(raw.id ?? d.id);
             if (Number.isFinite(numId)) idSet.add(numId);
+            docs.push(raw);
+            if (table === 'pedidos') {
+              const num = String(raw.numero ?? '').trim();
+              if (num && Number.isFinite(numId) && !remotePedByNumero.has(num)) {
+                remotePedByNumero.set(num, numId);
+              }
+            } else if (table === 'lineasPedido') {
+              const pid = Number(raw.pedidoId);
+              if (Number.isFinite(pid)) {
+                remoteLineasCountByPed.set(pid, (remoteLineasCountByPed.get(pid) || 0) + 1);
+              }
+            }
           });
           this.remoteIdsByTable.set(table, idSet);
+          this.remoteDocsCache.set(table, docs);
         } catch (error) {
           handleFirestoreError(error, OperationType.LIST, colPath);
         }
@@ -1040,10 +1478,20 @@ class BabylucFirebaseBridge {
         writes.push({ table: 'clientes', id: nid, data: sanitizeForFirestore('clientes', { ...row, id: nid }, uid) });
       }
 
-      // 6. Pedidos
+      // 6. Pedidos (sin duplicar pedidos cuyo número ya exista en la nube)
+      const skipLinesForExistingPedIds = new Set<number>();
       for (const row of await this.dexieDb.table('pedidos').toArray()) {
         const oid = Number(row.id);
         if ((this.remoteIdsByTable.get('pedidos') || new Set()).has(oid)) continue;
+        const num = String(row.numero ?? '').trim();
+        const existingRemotePedId = num ? remotePedByNumero.get(num) : undefined;
+        if (existingRemotePedId !== undefined) {
+          pedIdMap.set(oid, existingRemotePedId);
+          if ((remoteLineasCountByPed.get(existingRemotePedId) || 0) > 0) {
+            skipLinesForExistingPedIds.add(existingRemotePedId);
+          }
+          continue;
+        }
         const nid = reserveId('pedidos', oid);
         pedIdMap.set(oid, nid);
         const mappedCli = row.clienteId ? (cliIdMap.get(Number(row.clienteId)) ?? Number(row.clienteId)) : null;
@@ -1058,8 +1506,9 @@ class BabylucFirebaseBridge {
       for (const row of await this.dexieDb.table('lineasPedido').toArray()) {
         const oid = Number(row.id);
         if ((this.remoteIdsByTable.get('lineasPedido') || new Set()).has(oid)) continue;
-        const nid = reserveId('lineasPedido', oid);
         const mappedPed = pedIdMap.get(Number(row.pedidoId)) ?? Number(row.pedidoId);
+        if (skipLinesForExistingPedIds.has(mappedPed)) continue;
+        const nid = reserveId('lineasPedido', oid);
         const mappedArt = row.articuloId ? (artIdMap.get(Number(row.articuloId)) ?? Number(row.articuloId)) : null;
         const mappedVar = row.varianteId ? (varIdMap.get(Number(row.varianteId)) ?? Number(row.varianteId)) : null;
         writes.push({
@@ -1236,7 +1685,7 @@ class BabylucFirebaseBridge {
   private async applyRemoteUpserts(table: CollectionName, docs: Record<string, unknown>[]): Promise<void> {
     if (!this.dexieDb) return;
     const t = this.dexieDb.table(table);
-    this.isApplyingRemote = true;
+    this.beginRemoteApply();
     try {
       for (const raw of docs) {
         const clean: Record<string, unknown> = { ...raw };
@@ -1245,20 +1694,84 @@ class BabylucFirebaseBridge {
         if (!Number.isFinite(id)) continue;
         clean.id = id;
 
-        // Resolver posibles colisiones de índices únicos locales
+        // Normalizar claves foráneas numéricas para evitar fallos de tipo string vs number en Dexie/Map
+        if (table === 'lineasPedido') {
+          const rawPedId = Number(clean.pedidoId);
+          if (Number.isFinite(rawPedId)) {
+            clean.pedidoId = this.remappedPedidoIds.get(rawPedId) ?? rawPedId;
+          }
+          if (clean.articuloId !== null && clean.articuloId !== undefined) {
+            const aid = Number(clean.articuloId);
+            clean.articuloId = Number.isFinite(aid) ? aid : null;
+          }
+          if (clean.varianteId !== null && clean.varianteId !== undefined) {
+            const vid = Number(clean.varianteId);
+            clean.varianteId = Number.isFinite(vid) ? (this.remappedVarianteIds.get(vid) ?? vid) : null;
+          }
+        } else if (table === 'variantes') {
+          if (clean.articuloId !== null && clean.articuloId !== undefined) {
+            const aid = Number(clean.articuloId);
+            if (Number.isFinite(aid)) clean.articuloId = aid;
+          }
+        } else if (table === 'pedidos') {
+          if (clean.clienteId !== null && clean.clienteId !== undefined) {
+            const cid = Number(clean.clienteId);
+            clean.clienteId = Number.isFinite(cid) ? cid : null;
+          }
+        } else if (table === 'articulos') {
+          if (clean.categoriaId !== null && clean.categoriaId !== undefined) {
+            const cid = Number(clean.categoriaId);
+            clean.categoriaId = Number.isFinite(cid) ? cid : null;
+          }
+          if (clean.proveedorId !== null && clean.proveedorId !== undefined) {
+            const pid = Number(clean.proveedorId);
+            clean.proveedorId = Number.isFinite(pid) ? pid : null;
+          }
+        } else if (table === 'facturas_compra') {
+          if (clean.proveedorId !== null && clean.proveedorId !== undefined) {
+            const pid = Number(clean.proveedorId);
+            clean.proveedorId = Number.isFinite(pid) ? pid : null;
+          }
+        } else if (table === 'movimientos_stock') {
+          if (clean.articuloId !== null && clean.articuloId !== undefined) {
+            const aid = Number(clean.articuloId);
+            clean.articuloId = Number.isFinite(aid) ? aid : null;
+          }
+          if (clean.varianteId !== null && clean.varianteId !== undefined) {
+            const vid = Number(clean.varianteId);
+            clean.varianteId = Number.isFinite(vid) ? (this.remappedVarianteIds.get(vid) ?? vid) : null;
+          }
+        }
+
+        // Resolver posibles colisiones de índices únicos locales re-vinculando sus referencias hijas
         try {
           if (table === 'categorias' && typeof clean.nombre === 'string') {
             const existing = await t.where('nombre').equals(clean.nombre).first();
             if (existing && Number(existing.id) !== id) await t.delete(Number(existing.id));
           } else if (table === 'pedidos' && typeof clean.numero === 'string') {
             const existing = await t.where('numero').equals(clean.numero).first();
-            if (existing && Number(existing.id) !== id) await t.delete(Number(existing.id));
+            if (existing && Number(existing.id) !== id) {
+              const oldPedId = Number(existing.id);
+              this.remappedPedidoIds.set(oldPedId, id);
+              const lTable = this.dexieDb.table('lineasPedido');
+              const allLines = await lTable.toArray();
+              for (const line of allLines) {
+                if (Number(line.pedidoId) === oldPedId) {
+                  await lTable.put({ ...line, pedidoId: id });
+                }
+              }
+              await t.delete(oldPedId);
+            }
           } else if (table === 'variantes') {
             const existing = await t
               .where('[articuloId+talla+color]')
               .equals([Number(clean.articuloId), String(clean.talla || ''), String(clean.color || '')])
               .first();
-            if (existing && Number(existing.id) !== id) await t.delete(Number(existing.id));
+            if (existing && Number(existing.id) !== id) {
+              const oldVarId = Number(existing.id);
+              this.remappedVarianteIds.set(oldVarId, id);
+              await t.delete(oldVarId);
+            }
           } else if (table === 'registros_iva') {
             const existing = await t
               .where('[año+trimestre]')
@@ -1273,20 +1786,20 @@ class BabylucFirebaseBridge {
         await t.put(clean);
       }
     } finally {
-      this.isApplyingRemote = false;
+      this.endRemoteApply();
     }
   }
 
   private async applyRemoteDeletes(table: CollectionName, ids: number[]): Promise<void> {
     if (!this.dexieDb) return;
     const t = this.dexieDb.table(table);
-    this.isApplyingRemote = true;
+    this.beginRemoteApply();
     try {
       for (const id of ids) {
         await t.delete(id);
       }
     } finally {
-      this.isApplyingRemote = false;
+      this.endRemoteApply();
     }
   }
 }

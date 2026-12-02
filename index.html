@@ -1492,9 +1492,16 @@
             </div>
             <button id="sc-apply-pvp-rule" type="button" class="px-3 py-1.5 rounded-lg bg-white border border-gray-300 hover:bg-gray-50 font-semibold text-gray-800 cursor-pointer">Recalcular PVP nuevos</button>
           </div>
+          <div id="sc-iva-incluido-bar" class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-gray-50 border border-gray-200 px-3.5 py-2.5 rounded-xl text-xs">
+            <label for="sc-precios-con-iva" class="inline-flex items-center gap-2 cursor-pointer font-semibold text-gray-800">
+              <input id="sc-precios-con-iva" type="checkbox" class="w-4 h-4 rounded border-gray-300 accent-[#727D6E] cursor-pointer" />
+              <span>Los precios de la factura ya incluyen IVA (calcular precio real sin IVA)</span>
+            </label>
+            <span id="sc-iva-incluido-hint" class="text-[11px] text-gray-500">Actualmente: los precios introducidos son base sin IVA.</span>
+          </div>
           <div class="overflow-x-auto border border-gray-200 rounded-xl">
             <table class="min-w-full divide-y divide-gray-200 text-xs">
-              <thead class="bg-gray-50 uppercase text-gray-500"><tr><th class="px-2 py-2 text-left min-w-[270px]">Artículo, Categoría y Alias</th><th class="px-2 py-2 text-left min-w-[210px]">Tallas / Colores</th><th class="px-2 py-2">Cant.</th><th class="px-2 py-2">P.Unit</th><th class="px-2 py-2">IVA%</th><th class="px-2 py-2">RE%</th><th class="px-2 py-2">Stock</th><th class="px-2 py-2"></th></tr></thead>
+              <thead class="bg-gray-50 uppercase text-gray-500"><tr><th class="px-2 py-2 text-left min-w-[270px]">Artículo, Categoría y Alias</th><th class="px-2 py-2 text-left min-w-[210px]">Tallas / Colores</th><th class="px-2 py-2">Cant.</th><th class="px-2 py-2">P.Unit (s/IVA)</th><th class="px-2 py-2">IVA%</th><th class="px-2 py-2">RE%</th><th class="px-2 py-2">Stock</th><th class="px-2 py-2"></th></tr></thead>
               <tbody id="sc-lineas-tbody" class="divide-y divide-gray-100"></tbody>
             </table>
           </div>
